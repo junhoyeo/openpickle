@@ -13,6 +13,14 @@
   <img src="docs/screenshots/select.png" alt="Text selected across paragraphs, with the Copy menu open" height="540" />
 </p>
 
+<!-- gitreels:start -->
+<p align="center">
+  <a href="https://gitreels.com/junhoyeo/openpickle"><img src="https://gitreels.com/junhoyeo/openpickle.webp?lang=ko" alt="junhoyeo/openpickle in 15 seconds" width="100%"></a>
+  <br>
+  <a href="https://gitreels.com"><img src="https://gitreels.com/badge.svg" alt="Made with GitReels" height="24"></a>
+</p>
+<!-- gitreels:end -->
+
 openpickle is not made by, or affiliated with, the company behind Pickle. It talks to the same
 servers the iOS app does, with your own account.
 
