@@ -475,7 +475,10 @@ impl PickleAcpDriver {
                 let lines: Vec<String> = history.messages[start..]
                     .iter()
                     .filter_map(|item| {
-                        let text = clean_pickle_text(item.text.as_deref().unwrap_or(""));
+                        let text = converter::render_pickle_message(
+                            item.text.as_deref().unwrap_or(""),
+                            item.app_references.as_ref(),
+                        );
                         if text.is_empty() {
                             None
                         } else {
@@ -1052,6 +1055,7 @@ impl AcpAgent for PickleAcpDriver {
                 .copied();
 
             let mut emitted_by_msg: HashMap<String, String> = HashMap::new();
+            let mut emitted_attachments: HashSet<String> = HashSet::new();
             let mut handled_requests: HashSet<String> = HashSet::new();
             let mut seen_subagents: HashSet<String> = HashSet::new();
             let mut last_seq = prev_session_seq.unwrap_or(current_room_seq);
@@ -1068,6 +1072,7 @@ impl AcpAgent for PickleAcpDriver {
                         prev_seq,
                         &ctx.handle,
                         &mut emitted_by_msg,
+                        &mut emitted_attachments,
                         &mut handled_requests,
                         &mut seen_subagents,
                         true,
@@ -1221,6 +1226,7 @@ impl AcpAgent for PickleAcpDriver {
                                             delta_cursor,
                                             &ctx.handle,
                                             &mut emitted_by_msg,
+                                            &mut emitted_attachments,
                                             &mut handled_requests,
                                             &mut seen_subagents,
                                             false,
@@ -1259,6 +1265,7 @@ impl AcpAgent for PickleAcpDriver {
                                         delta_cursor,
                                         &ctx.handle,
                                         &mut emitted_by_msg,
+                                        &mut emitted_attachments,
                                         &mut handled_requests,
                                         &mut seen_subagents,
                                         false,
@@ -1316,6 +1323,7 @@ impl AcpAgent for PickleAcpDriver {
                                             delta_cursor,
                                             &ctx.handle,
                                             &mut emitted_by_msg,
+                                            &mut emitted_attachments,
                                             &mut handled_requests,
                                             &mut seen_subagents,
                                             false,
@@ -1387,12 +1395,13 @@ impl AcpAgent for PickleAcpDriver {
                                     if is_primary_character_room =>
                                 {
                                     last_thought_label = None;
-                                    emit_delta(
+                                    emit_delta_rendered(
                                         &ctx.handle,
                                         &mut emitted_by_msg,
                                         &mut received_any_assistant,
                                         &id,
-                                        &text,
+                                        converter::render_pickle_message_streaming(&text),
+                                        true,
                                     );
                                     if !pending_handoffs.values().any(|h| !h.finished) {
                                         let q = if saw_subagent && !post_handoff_assistant_received {
@@ -1411,12 +1420,13 @@ impl AcpAgent for PickleAcpDriver {
                                     for tc_id in activity_tool_calls.drain() {
                                         ctx.handle.update_tool_call(&tc_id, "completed", None);
                                     }
-                                    emit_delta(
+                                    emit_delta_rendered(
                                         &ctx.handle,
                                         &mut emitted_by_msg,
                                         &mut received_any_assistant,
                                         &id,
-                                        &text,
+                                        converter::render_pickle_message(&text, None),
+                                        true,
                                     );
                                     if saw_subagent && seq > subagent_max_seq {
                                         post_handoff_assistant_received = true;
@@ -1536,6 +1546,7 @@ impl AcpAgent for PickleAcpDriver {
                                                     delta_cursor,
                                                     &ctx.handle,
                                                     &mut emitted_by_msg,
+                                                    &mut emitted_attachments,
                                                     &mut handled_requests,
                                                     &mut seen_subagents,
                                                     false,
@@ -1577,6 +1588,7 @@ impl AcpAgent for PickleAcpDriver {
                                                 delta_cursor,
                                                 &ctx.handle,
                                                 &mut emitted_by_msg,
+                                                &mut emitted_attachments,
                                                 &mut handled_requests,
                                                 &mut seen_subagents,
                                                 false,
@@ -1609,6 +1621,7 @@ impl AcpAgent for PickleAcpDriver {
                                             delta_cursor,
                                             &ctx.handle,
                                             &mut emitted_by_msg,
+                                            &mut emitted_attachments,
                                             &mut handled_requests,
                                             &mut seen_subagents,
                                             false,
@@ -1661,6 +1674,7 @@ impl AcpAgent for PickleAcpDriver {
                             delta_cursor,
                             &ctx.handle,
                             &mut emitted_by_msg,
+                            &mut emitted_attachments,
                             &mut handled_requests,
                             &mut seen_subagents,
                             false,
@@ -1682,6 +1696,7 @@ impl AcpAgent for PickleAcpDriver {
                             delta_cursor,
                             &mut ctx,
                             &mut emitted_by_msg,
+                            &mut emitted_attachments,
                             &mut handled_requests,
                             &mut seen_subagents,
                             &mut received_any_assistant,
@@ -1697,6 +1712,7 @@ impl AcpAgent for PickleAcpDriver {
                         last_seq,
                         &mut ctx,
                         &mut emitted_by_msg,
+                        &mut emitted_attachments,
                         &mut handled_requests,
                         &mut seen_subagents,
                         &mut received_any_assistant,
@@ -1728,14 +1744,14 @@ impl AcpAgent for PickleAcpDriver {
     }
 }
 
-fn emit_delta(
+fn emit_delta_rendered(
     handle: &SessionHandle,
     emitted: &mut HashMap<String, String>,
     received: &mut bool,
     msg_id: &str,
-    raw: &str,
+    formatted: String,
+    allow_full_reemit: bool,
 ) {
-    let formatted = converter::render_pickle_message(raw, None);
     if formatted.is_empty() {
         return;
     }
@@ -1749,8 +1765,12 @@ fn emit_delta(
         }
     } else if prev.is_empty() {
         handle.send_text(&formatted, Some(msg_id));
-    } else {
+    } else if allow_full_reemit {
         handle.send_text(&format!("\n\n{formatted}"), Some(msg_id));
+    } else {
+        // Already emitted via SSE; avoid duplicating the full message when history/delta
+        // resolves an `app_references` label or quote differently.
+        return;
     }
     emitted.insert(msg_id.to_owned(), formatted);
     *received = true;
@@ -1893,6 +1913,7 @@ impl PickleAcpDriver {
         mut cursor: i64,
         handle: &SessionHandle,
         emitted_by_msg: &mut HashMap<String, String>,
+        emitted_attachments: &mut HashSet<String>,
         handled_requests: &mut HashSet<String>,
         seen_subagents: &mut HashSet<String>,
         emit_subagents_completed: bool,
@@ -1926,15 +1947,16 @@ impl PickleAcpDriver {
                         } else {
                             rendered
                         };
-                        emit_delta(
+                        emit_delta_rendered(
                             handle,
                             emitted_by_msg,
                             &mut emitted_any_assistant,
                             &item.id,
-                            &formatted,
+                            formatted,
+                            !already_seen,
                         );
                     }
-                    if !already_seen
+                    if emitted_attachments.insert(item.id.clone())
                         && converter::emit_history_attachments(item, handle, Some(&item.id)) > 0
                     {
                         emitted_any_assistant = true;
@@ -1979,6 +2001,7 @@ impl PickleAcpDriver {
         mut cursor: i64,
         ctx: &mut PromptContext,
         emitted_by_msg: &mut HashMap<String, String>,
+        emitted_attachments: &mut HashSet<String>,
         handled_requests: &mut HashSet<String>,
         seen_subagents: &mut HashSet<String>,
         received_any_assistant: &mut bool,
@@ -1992,6 +2015,7 @@ impl PickleAcpDriver {
                     cursor,
                     &ctx.handle,
                     emitted_by_msg,
+                    emitted_attachments,
                     handled_requests,
                     seen_subagents,
                     false,

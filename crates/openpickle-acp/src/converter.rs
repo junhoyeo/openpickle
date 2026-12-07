@@ -30,61 +30,152 @@ pub struct PickleAttachment {
 
 /// Converts a Pickle message body into clean Markdown suitable for ACP clients.
 ///
-/// - When the text contains structured ```` ```card ```` blocks or `pickle://chat` room links,
-///   uses `openpickle_api::content::parse_message` to render cards as clean Markdown tables /
-///   key-value fields and rewrites internal `pickle://` links into readable labels.
-/// - For plain/streaming text without cards, falls back to `clean_pickle_text` so SSE
-///   `AssistantPartial` chunks keep monotone prefix growth without jitter.
+/// - Prose outside ```` ```card ```` fences is cleaned with `clean_pickle_text` so streaming
+///   prefixes remain 100% monotone when a card arrives later in the same message.
+/// - Complete ```` ```card ... ``` ```` blocks are parsed via `openpickle_api::content::parse_message`
+///   and rendered as clean Markdown cards/tables or room labels.
 pub fn render_pickle_message(
     raw: &str,
     app_references: Option<&BTreeMap<String, String>>,
+) -> String {
+    render_pickle_message_inner(raw, app_references, false)
+}
+
+/// Streaming-safe variant of [`render_pickle_message`] for SSE `AssistantPartial` chunks:
+/// defers rendering any trailing unclosed ```` ```card ```` fence until its closing ```` ``` ````
+/// arrives so partial card markup never breaks prefix monotonicity.
+pub fn render_pickle_message_streaming(raw: &str) -> String {
+    render_pickle_message_inner(raw, None, true)
+}
+
+fn render_pickle_message_inner(
+    raw: &str,
+    app_references: Option<&BTreeMap<String, String>>,
+    defer_unclosed_card: bool,
 ) -> String {
     if raw.trim().is_empty() {
         return String::new();
     }
 
-    let has_structured = raw.contains("```card")
-        || raw.contains("pickle://chat")
-        || raw.contains("handoff:")
-        || raw.contains("attachment:");
-    if !has_structured {
-        return clean_pickle_text(raw);
+    if !raw.contains("```card") {
+        return rewrite_inline_pickle_links(&clean_pickle_text(raw), app_references);
     }
 
-    let blocks = parse_message(raw);
-    if blocks.is_empty() {
-        return clean_pickle_text(raw);
-    }
+    let mut segments: Vec<String> = Vec::new();
+    let mut rest = raw;
 
-    let mut rendered = Vec::new();
-    for block in blocks {
-        match block {
-            Block::Bubble(rich) => {
-                let text = render_rich_text(&rich, app_references);
-                let cleaned = clean_pickle_text(&text);
-                if !cleaned.is_empty() {
-                    rendered.push(cleaned);
+    while let Some(card_start) = rest.find("```card") {
+        let before = &rest[..card_start];
+        let before_clean = rewrite_inline_pickle_links(&clean_pickle_text(before), app_references);
+        if !before_clean.is_empty() {
+            segments.push(before_clean);
+        }
+
+        let after_open = &rest[card_start + "```card".len()..];
+        // Find the closing ``` fence on its own line (or anywhere after the opening newline).
+        let first_nl = after_open.find('\n');
+        let close_pos = first_nl.and_then(|nl| {
+            let body = &after_open[nl + 1..];
+            body.find("```").map(|idx| nl + 1 + idx)
+        });
+
+        match close_pos {
+            Some(close_rel) => {
+                let card_block_end = close_rel + "```".len();
+                let card_block = &rest[card_start..card_start + "```card".len() + card_block_end];
+                let parsed = parse_message(card_block);
+                for block in parsed {
+                    match block {
+                        Block::Bubble(rich) => {
+                            let text = render_rich_text(&rich, app_references);
+                            let cleaned = clean_pickle_text(&text);
+                            if !cleaned.is_empty() {
+                                segments.push(cleaned);
+                            }
+                        }
+                        Block::Card(card) => {
+                            let md = render_card_markdown(&card, app_references);
+                            if !md.is_empty() {
+                                segments.push(md);
+                            }
+                        }
+                        Block::RoomLink(room_id) => {
+                            let url = LinkTarget::Room(room_id.clone()).into_link();
+                            let label = app_references
+                                .and_then(|refs| refs.get(&url))
+                                .map(String::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&room_id);
+                            segments.push(format!("> **Chat room:** {label}"));
+                        }
+                    }
                 }
+                rest = &rest[card_start + "```card".len() + card_block_end..];
             }
-            Block::Card(card) => {
-                let md = render_card_markdown(&card, app_references);
-                if !md.is_empty() {
-                    rendered.push(md);
+            None => {
+                if defer_unclosed_card {
+                    // Wait until the closing fence arrives so partial card lines don't jitter.
+                    rest = "";
+                    break;
                 }
-            }
-            Block::RoomLink(room_id) => {
-                let url = LinkTarget::Room(room_id.clone()).into_link();
-                let label = app_references
-                    .and_then(|refs| refs.get(&url))
-                    .map(String::as_str)
-                    .filter(|s| !s.is_empty())
-                    .unwrap_or(&room_id);
-                rendered.push(format!("> **Chat room:** {label}"));
+                let parsed = parse_message(&rest[card_start..]);
+                for block in parsed {
+                    match block {
+                        Block::Bubble(rich) => {
+                            let text = render_rich_text(&rich, app_references);
+                            let cleaned = clean_pickle_text(&text);
+                            if !cleaned.is_empty() {
+                                segments.push(cleaned);
+                            }
+                        }
+                        Block::Card(card) => {
+                            let md = render_card_markdown(&card, app_references);
+                            if !md.is_empty() {
+                                segments.push(md);
+                            }
+                        }
+                        Block::RoomLink(room_id) => {
+                            let url = LinkTarget::Room(room_id.clone()).into_link();
+                            let label = app_references
+                                .and_then(|refs| refs.get(&url))
+                                .map(String::as_str)
+                                .filter(|s| !s.is_empty())
+                                .unwrap_or(&room_id);
+                            segments.push(format!("> **Chat room:** {label}"));
+                        }
+                    }
+                }
+                rest = "";
+                break;
             }
         }
     }
 
-    rendered.join("\n\n")
+    let tail = rewrite_inline_pickle_links(&clean_pickle_text(rest), app_references);
+    if !tail.is_empty() {
+        segments.push(tail);
+    }
+
+    segments.join("\n\n")
+}
+
+fn rewrite_inline_pickle_links(
+    text: &str,
+    app_references: Option<&BTreeMap<String, String>>,
+) -> String {
+    let Some(refs) = app_references else {
+        return text.to_owned();
+    };
+    if !text.contains("pickle://chat") {
+        return text.to_owned();
+    }
+    let mut out = text.to_owned();
+    for (url, label) in refs {
+        if url.starts_with("pickle://chat") && !label.is_empty() {
+            out = out.replace(url, &format!("**{label}**"));
+        }
+    }
+    out
 }
 
 fn render_rich_text(rich: &RichText, app_references: Option<&BTreeMap<String, String>>) -> String {
@@ -137,8 +228,9 @@ fn render_rich_text(rich: &RichText, app_references: Option<&BTreeMap<String, St
                     out.push(')');
                 }
                 Some(LinkTarget::Room(room_id)) => {
+                    let canonical = LinkTarget::Room(room_id.clone()).into_link();
                     let label = app_references
-                        .and_then(|refs| refs.get(target))
+                        .and_then(|refs| refs.get(target).or_else(|| refs.get(&canonical)))
                         .map(String::as_str)
                         .filter(|s| !s.is_empty())
                         .unwrap_or(if slice.is_empty() { &room_id } else { slice });
@@ -379,10 +471,16 @@ pub fn handoff_kind_to_acp_tool_kind(kind: &str) -> &'static str {
 
 /// Converts a `HandoffScreen` (plan markdown + log nodes + state) into ACP v1 `PlanEntry` items.
 pub fn handoff_to_plan_entries(screen: &HandoffScreen) -> Vec<PlanEntry> {
+    let state_lower = screen.state.trim().to_ascii_lowercase();
     let terminal_done = matches!(
-        screen.state.as_str(),
+        state_lower.as_str(),
         "done" | "completed" | "finished" | "succeeded"
     );
+    let terminal_any = terminal_done
+        || matches!(
+            state_lower.as_str(),
+            "failed" | "canceled" | "cancelled" | "aborted" | "expired" | "error"
+        );
     let mut entries = Vec::new();
 
     for block in &screen.plan_blocks {
@@ -457,7 +555,7 @@ pub fn handoff_to_plan_entries(screen: &HandoffScreen) -> Vec<PlanEntry> {
                 status: status.to_owned(),
             });
         }
-    } else if !terminal_done
+    } else if !terminal_any
         && !entries.iter().any(|e| e.status == "in_progress")
         && let Some(first_pending) = entries.iter_mut().find(|e| e.status == "pending")
     {
@@ -741,5 +839,52 @@ mod tests {
         assert!(text.contains("**식당 예약 통화** (Live, 32s)"));
         assert!(text.contains("- **Pickle:** 내일 저녁 7시 2명 예약 가능할까요?"));
         assert!(text.contains("- **레스토랑:** 네 가능합니다! [keypad: `1`]"));
+    }
+
+    #[test]
+    fn streaming_partial_defers_unclosed_card_and_preserves_monotone_prefix() {
+        let p1 = "<bubble>- 첫 번째 항목\n## 안내";
+        let p2 = "<bubble>- 첫 번째 항목\n## 안내</bubble>\n\n```card\n# 예약 중";
+        let p3 =
+            "<bubble>- 첫 번째 항목\n## 안내</bubble>\n\n```card\n# 예약 완료\n- **시간** 7시\n```";
+
+        let r1 = render_pickle_message_streaming(p1);
+        let r2 = render_pickle_message_streaming(p2);
+        let r3 = render_pickle_message(p3, None);
+
+        assert_eq!(r1, "- 첫 번째 항목\n## 안내");
+        assert_eq!(
+            r2, r1,
+            "unclosed card fence must be deferred during streaming"
+        );
+        assert!(
+            r3.starts_with(&r2),
+            "final rendered output must preserve streaming prefix: r2={r2:?}, r3={r3:?}"
+        );
+        assert!(r3.contains("### 예약 완료"));
+        assert!(r3.contains("- **시간:** 7시"));
+    }
+
+    #[test]
+    fn failed_handoff_does_not_promote_pending_plan_entry() {
+        let screen = HandoffScreen {
+            kind: "handoff".to_owned(),
+            state: "failed".to_owned(),
+            title: "실패한 작업".to_owned(),
+            requested_at_epoch_ms: 0.0,
+            latest_log_text: None,
+            latest_log_kind: None,
+            handoff_estimate_pct: None,
+            plan_blocks: vec![HandoffPlanBlock {
+                r#type: "prose".to_owned(),
+                markdown: Some("- [x] 1단계\n- [ ] 2단계".to_owned()),
+            }],
+            log_entries: vec![],
+            log_nodes: vec![],
+        };
+        let plan = handoff_to_plan_entries(&screen);
+        assert_eq!(plan.len(), 2);
+        assert_eq!(plan[0].status, "completed");
+        assert_eq!(plan[1].status, "pending");
     }
 }

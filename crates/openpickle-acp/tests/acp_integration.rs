@@ -1426,7 +1426,28 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
             ),
             ("GET", "/api/rooms/room-char-1/history/delta") => MockReply::json(
                 200,
-                r#"{"v":1,"items":[],"reactions":[],"card_states":[],"next_after":1053,"has_more":false,"head_seq":1053,"log_epoch":"e1","projection_version":1,"read_seq":1053}"#,
+                json!({
+                    "v": 1,
+                    "items": [{
+                        "role": "assistant",
+                        "id": "asst-1053",
+                        "text": "<bubble>예약 완료!</bubble>\n\n```card\n# 확정\n- **인원** 2명\n```",
+                        "at": 2.0,
+                        "seq": 1053,
+                        "inline_images": {
+                            "attachments/2026-12-08/live-confirm.png": "https://cdn.example.com/live-confirm.png?sig=2"
+                        }
+                    }],
+                    "reactions": [],
+                    "card_states": [],
+                    "next_after": 1053,
+                    "has_more": false,
+                    "head_seq": 1053,
+                    "log_epoch": "e1",
+                    "projection_version": 1,
+                    "read_seq": 1053
+                })
+                .to_string(),
             ),
             ("PUT", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
             _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
@@ -1522,6 +1543,11 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
         all_text.contains("### 확정"),
         "missing live card title: {all_text}"
     );
+    assert_eq!(
+        all_text.matches("### 확정").count(),
+        1,
+        "live SSE card must not be duplicated by delta drain: {all_text}"
+    );
     assert!(
         !all_text.contains("```card"),
         "raw card fence leaked: {all_text}"
@@ -1540,6 +1566,21 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
                     == Some("menu.pdf")
         }),
         "expected resource_link for menu.pdf: {updates:#?}"
+    );
+
+    assert!(
+        updates.iter().any(|u| {
+            u.get("sessionUpdate").and_then(Value::as_str) == Some("agent_message_chunk")
+                && u.get("content")
+                    .and_then(|c| c.get("type"))
+                    .and_then(Value::as_str)
+                    == Some("resource_link")
+                && u.get("content")
+                    .and_then(|c| c.get("name"))
+                    .and_then(Value::as_str)
+                    == Some("live-confirm.png")
+        }),
+        "expected live SSE turn attachment resource_link for live-confirm.png: {updates:#?}"
     );
 
     assert!(

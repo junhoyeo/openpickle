@@ -323,13 +323,18 @@ impl SessionHandle {
     }
 
     pub fn send_session_info(&self, title: Option<&str>, updated_at: Option<&str>) {
+        let title = title.filter(|s| !s.is_empty());
+        let updated_at = updated_at.filter(|s| !s.is_empty());
+        if title.is_none() && updated_at.is_none() {
+            return;
+        }
         let mut update = json!({
             "sessionUpdate": "session_info_update",
         });
-        if let Some(t) = title.filter(|s| !s.is_empty()) {
+        if let Some(t) = title {
             update["title"] = json!(t);
         }
-        if let Some(ts) = updated_at.filter(|s| !s.is_empty()) {
+        if let Some(ts) = updated_at {
             update["updatedAt"] = json!(ts);
         }
         self.emit_update(update);
