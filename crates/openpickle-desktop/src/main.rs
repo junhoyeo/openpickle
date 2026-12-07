@@ -160,7 +160,11 @@ fn main() {
             cx.spawn(async move |cx| {
                 loop {
                     cx.background_executor().timer(Duration::from_secs(1)).await;
-                    if openpickle_desktop::theme::reload_omarchy() {
+                    let changed = cx
+                        .background_executor()
+                        .spawn(async { openpickle_desktop::theme::reload_omarchy() })
+                        .await;
+                    if changed {
                         cx.update(|cx| cx.refresh_windows());
                     }
                 }
