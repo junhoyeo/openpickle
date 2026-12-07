@@ -1,6 +1,5 @@
 //! Kakao OAuth redirect normalization and Linux/Omarchy browser callback listener.
 
-use std::io;
 use std::process::Command;
 
 use openpickle_api::kakao::{KAKAO_REDIRECT_URI, KakaoConfig};
@@ -65,7 +64,7 @@ pub fn open_browser(url: &str) -> bool {
 pub mod linux {
     use super::*;
     use std::fs;
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{self, BufRead, BufReader, Read, Write};
     use std::net::Shutdown;
     use std::os::unix::fs::PermissionsExt;
     use std::os::unix::net::{UnixListener, UnixStream};
