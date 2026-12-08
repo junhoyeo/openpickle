@@ -1619,9 +1619,10 @@ async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
             MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
         }
         ("POST", "/api/chat/requests/card-1/answer") => MockReply::json(200, r#"{"status":"ok"}"#),
-        ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
-            MockReply::json(200, r#"{"items":[],"next_after":11,"has_more":false,"card_states":[]}"#)
-        }
+        ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => MockReply::json(
+            200,
+            r#"{"items":[],"next_after":11,"has_more":false,"card_states":[]}"#,
+        ),
         ("POST", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
         _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
     })
@@ -1803,7 +1804,10 @@ async fn serializes_parallel_prompts_targeting_same_room_and_supports_queue_canc
                         }
                     }
                     ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
-                        MockReply::json(200, r#"{"items":[],"next_after":12,"has_more":false,"card_states":[]}"#)
+                        MockReply::json(
+                            200,
+                            r#"{"items":[],"next_after":12,"has_more":false,"card_states":[]}"#,
+                        )
                     }
                     ("POST", "/api/rooms/room-char-1/read") => {
                         MockReply::json(200, r#"{"status":"ok"}"#)

@@ -149,8 +149,8 @@ fn unwrap_anchored_t3_envelope(trimmed: &str) -> &str {
         }
     }
 
-    let has_leading_user_request = starts_with_open_tag(rest, "user_request")
-        && rest.contains("</user_request>");
+    let has_leading_user_request =
+        starts_with_open_tag(rest, "user_request") && rest.contains("</user_request>");
     if !peeled_strong_envelope && !has_leading_user_request {
         return trimmed;
     }
@@ -315,9 +315,7 @@ fn parse_subagent_role_line(line: &str) -> Option<String> {
     if !lower.starts_with("act as ") {
         return None;
     }
-    let marker_pos = lower
-        .find("sub-agent")
-        .or_else(|| lower.find("subagent"))?;
+    let marker_pos = lower.find("sub-agent").or_else(|| lower.find("subagent"))?;
     let tail = lower[marker_pos..].trim_end_matches('.');
     if !matches!(
         tail,
@@ -509,8 +507,16 @@ mod tests {
     fn keeps_delegation_header_when_flag_enabled() {
         let delegated = "<user_request>\n[T3 Code: the agent in T3 thread \"thr-42\" sent this message, not the user.]\n\nAct as the general sub-agent for this task.\n\n안녕\n</user_request><runtime_info>info</runtime_info>";
         let parsed = parse_t3_prompt_with_options(delegated, true);
-        assert!(parsed.text.starts_with("[T3 Code: the agent in T3 thread \"thr-42\""));
-        assert!(parsed.text.contains("Act as the general sub-agent for this task."));
+        assert!(
+            parsed
+                .text
+                .starts_with("[T3 Code: the agent in T3 thread \"thr-42\"")
+        );
+        assert!(
+            parsed
+                .text
+                .contains("Act as the general sub-agent for this task.")
+        );
         assert!(parsed.text.ends_with("안녕"));
         assert_eq!(parsed.delegated_from.as_deref(), Some("thr-42"));
         assert_eq!(parsed.subagent_role.as_deref(), Some("general"));
