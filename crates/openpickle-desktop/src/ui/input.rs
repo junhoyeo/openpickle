@@ -46,6 +46,7 @@ pub fn bind_keys(cx: &mut App) {
         KeyBinding::new("shift-right", SelectRight, context),
         KeyBinding::new("secondary-a", SelectAll, context),
         KeyBinding::new("secondary-v", Paste, context),
+        KeyBinding::new("shift-insert", Paste, context),
         KeyBinding::new("secondary-c", Copy, context),
         KeyBinding::new("secondary-x", Cut, context),
         KeyBinding::new("home", Home, context),
@@ -189,10 +190,23 @@ impl TextInput {
         self.replace_text_in_range(None, "", window, cx)
     }
 
+    /// Inserts pasted text at the current selection, flattening newlines for this single-line
+    /// field.
+    pub fn paste_text(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+    }
+
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
-        if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-            self.replace_text_in_range(None, &text.replace('\n', " "), window, cx);
+        let Some(item) = cx.read_from_clipboard() else {
+            return;
+        };
+        if let Some(text) = item.text() {
+            self.paste_text(&text, window, cx);
+            return;
         }
+        // Non-text clipboard contents (images, copied files) may be handled by a surrounding view
+        // such as ChatView.
+        cx.propagate();
     }
 
     fn copy(&mut self, _: &Copy, _: &mut Window, cx: &mut Context<Self>) {
