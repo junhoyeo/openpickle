@@ -886,10 +886,14 @@ fn info_card(surface: Div, card: &Card, cx: &RowContext) -> Div {
 
 fn request_card(surface: Div, request: &Request, cx: &RowContext) -> Div {
     let faint = theme::color(theme::TEXT_FAINT);
+    let padding = px(16.);
+    // The question and the options break between words inside the card, whose width is
+    // REQUEST_WIDTH unless the column is narrower.
+    let wrap = px(REQUEST_WIDTH).min(cx.content_width) - padding * 2.;
     let mut card = surface
         .w(px(REQUEST_WIDTH))
         .max_w_full()
-        .p(px(16.))
+        .p(padding)
         .pt(px(20.))
         .flex()
         .flex_col()
@@ -910,7 +914,7 @@ fn request_card(surface: Div, request: &Request, cx: &RowContext) -> Div {
                 .child(plain(&request.caption, cx)),
         );
     if let Some(question) = &request.question {
-        card = card.child(plain(question, cx));
+        card = card.child(text(question, &[], Some(wrap), cx));
     }
     let settled = request.status != RequestStatus::Pending;
     for option in &request.options {
@@ -921,7 +925,12 @@ fn request_card(surface: Div, request: &Request, cx: &RowContext) -> Div {
                     pill.bg(theme::color(theme::CHROME_SELECTED))
                 })
                 .when(settled && !option.chosen, |pill| pill.text_color(faint))
-                .child(plain(&option.label, cx)),
+                .child(text(
+                    &option.label,
+                    &[],
+                    Some(wrap - INSET_PILL_PADDING * 2.),
+                    cx,
+                )),
         );
     }
     let status = match request.status {
@@ -936,11 +945,14 @@ fn request_card(surface: Div, request: &Request, cx: &RowContext) -> Div {
     card
 }
 
+/// Space between the edge of an [`inset_pill`] and what it holds.
+const INSET_PILL_PADDING: Pixels = px(18.);
+
 /// The darker pill inside a request card.
 fn inset_pill() -> Div {
     div()
         .min_h(px(50.))
-        .px(px(18.))
+        .px(INSET_PILL_PADDING)
         .py(px(10.))
         .flex()
         .items_center()

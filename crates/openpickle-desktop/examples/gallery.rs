@@ -11,6 +11,8 @@
 //! `file-demo` shows the preview of a made-up file with its Download button, and with `saved`
 //! as it is after the download.
 //!
+//! `choices` ends the chat with a question whose answers each take more than one line.
+//!
 //! Opens the chat screen with made-up messages that have the same structure as the Figma frames,
 //! to compare the two side by side: `cargo run -p openpickle-desktop --example gallery`.
 //! Pass `login` to see the sign-in screen instead, or `app` to run the whole window on these
@@ -40,7 +42,7 @@ use openpickle_desktop::{
     content::{Block, parse_message},
     model::{
         Attachment, AttachmentKind, Explore, Invite, Message, Offer, OfferSection, Part, Person,
-        Request, RequestStatus, SearchResult, Side, Social, build_rows,
+        Request, RequestOption, RequestStatus, SearchResult, Side, Social, build_rows,
     },
     protocol::{Command, HandoffCard, Update},
     ui::{self, chat::ChatView, login::LoginView},
@@ -568,6 +570,34 @@ fn main() {
             &serde_json::from_value(task).unwrap(),
             None,
         ));
+    }
+
+    // `choices` asks a question whose answers are too long for one line of the card.
+    if std::env::args().any(|arg| arg == "choices") {
+        let option = |label: &str| RequestOption {
+            label: label.into(),
+            chosen: false,
+        };
+        messages.push(Message {
+            id: "choices".into(),
+            seq: 12,
+            at: Local::now().timestamp() as f64,
+            side: Side::Theirs,
+            parts: vec![Part::Request(Arc::new(Request {
+                caption: "Pickle asks".into(),
+                question: Some("수업 자리가 나면 어디까지 제가 알아서 처리해도 될까요?".into()),
+                options: vec![
+                    option("매번 물어보기: 신청하기 전에 항상 먼저 확인을 받을게요."),
+                    option(
+                        "결제만 물어보기: 자리는 바로 맡고, 결제가 필요할 때만 확인을 받을게요.",
+                    ),
+                    option("알아서 하기: 신청부터 결제까지 끝내고 결과만 알려 드릴게요."),
+                ],
+                status: RequestStatus::Pending,
+            }))],
+            reply_role: None,
+            decorations: Default::default(),
+        });
     }
 
     // `many` repeats the conversation to check that a long history costs nothing at launch.
