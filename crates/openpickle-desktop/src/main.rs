@@ -96,6 +96,7 @@ fn main() {
         .detach();
         let main_window = cx
             .open_window(ui::window_options(cx), |window, cx| {
+                openpickle_desktop::theme::attach_window_appearance(window);
                 cx.new(|cx| Shell::new(commands, updates, window, cx))
             })
             .expect("the main window");
