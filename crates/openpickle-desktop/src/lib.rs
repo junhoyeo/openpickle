@@ -8,6 +8,7 @@ pub mod convert;
 pub(crate) mod dock_icon;
 pub mod kakao_callback;
 pub mod model;
+pub mod passkey;
 pub mod phone;
 pub mod profile;
 pub mod protocol;

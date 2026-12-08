@@ -897,6 +897,7 @@ impl Shell {
                 LoginEvent::SignInToken(login_session_token) => Command::SignInToken {
                     login_session_token: login_session_token.clone(),
                 },
+                LoginEvent::SignInPasskey => Command::SignInPasskey,
             };
             this.commands.send(command).ok();
         }));

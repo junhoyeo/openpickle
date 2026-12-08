@@ -3901,6 +3901,7 @@ dependencies = [
 name = "openpickle-desktop"
 version = "1.1.0"
 dependencies = [
+ "base64 0.23.1",
  "cc",
  "chrono",
  "dirs 6.0.0",
