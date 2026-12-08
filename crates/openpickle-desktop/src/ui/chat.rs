@@ -551,6 +551,11 @@ impl ChatView {
                 }
                 match result {
                     Ok(new) if this.attachments.iter().any(|old| old.file == new.file) => {}
+                    Ok(_) if this.attachments.len() >= MAX_ATTACHMENTS => {
+                        this.paths_to_read.clear();
+                        this.attachment_notice =
+                            Some(format!("At most {MAX_ATTACHMENTS} files per message").into());
+                    }
                     Ok(new) => this.attachments.push(new),
                     Err(reason) => this.attachment_notice = Some(reason.into()),
                 }
@@ -563,6 +568,10 @@ impl ChatView {
     }
 
     fn paste(&mut self, _: &Paste, window: &mut Window, cx: &mut Context<Self>) {
+        // Handled in the capture phase so ChatView owns paste uniformly for both `room_focus` and
+        // `self.input` with a single OS clipboard read and without `TextInput` consuming
+        // `ExternalPaths` or mixed items as text.
+        cx.stop_propagation();
         if !self.can_send {
             return;
         }
@@ -571,13 +580,14 @@ impl ChatView {
         };
         let mut paths = Vec::new();
         let mut images = Vec::new();
-        for entry in item.entries() {
+        let mut text = String::new();
+        for entry in item.into_entries() {
             match entry {
                 ClipboardEntry::ExternalPaths(external) => {
                     paths.extend(external.paths().iter().cloned());
                 }
-                ClipboardEntry::Image(image) => images.push(image.clone()),
-                ClipboardEntry::String(_) => {}
+                ClipboardEntry::Image(image) => images.push(image),
+                ClipboardEntry::String(string) => text.push_str(string.text()),
             }
         }
         if !paths.is_empty() {
@@ -590,7 +600,7 @@ impl ChatView {
             window.focus(&self.input.focus_handle(cx), cx);
             return;
         }
-        if let Some(text) = item.text() {
+        if !text.is_empty() {
             window.focus(&self.input.focus_handle(cx), cx);
             self.input
                 .update(cx, |input, cx| input.paste_text(&text, window, cx));
@@ -612,9 +622,8 @@ impl ChatView {
             let name = format!("pasted-image-{:08x}.{ext}", image.id() as u32);
             match AttachmentFile::new(name, image.bytes) {
                 Ok(file) => {
-                    let picked = Picked::new(file);
-                    if !self.attachments.iter().any(|old| old.file == picked.file) {
-                        self.attachments.push(picked);
+                    if !self.attachments.iter().any(|old| old.file == file) {
+                        self.attachments.push(Picked::new(file));
                     }
                 }
                 Err(reason) => {
@@ -1010,7 +1019,14 @@ impl ChatView {
             .justify_start()
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|this, _, window, cx| window.focus(&this.input.focus_handle(cx), cx)),
+                cx.listener(|this, _, window, cx| {
+                    if !window.default_prevented() {
+                        let focus = this.input.focus_handle(cx);
+                        if !focus.is_focused(window) {
+                            window.focus(&focus, cx);
+                        }
+                    }
+                }),
             )
             .child(
                 div()
@@ -1275,7 +1291,7 @@ impl Render for ChatView {
             .line_height(theme::BODY_LINE)
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_everything(cx)))
-            .on_action(cx.listener(Self::paste))
+            .capture_action(cx.listener(Self::paste))
             .on_action(cx.listener(|_, _: &Find, _, cx| cx.emit(ChatEvent::Search)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
@@ -1978,15 +1994,11 @@ mod tests {
     #[gpui::test]
     fn pasting_image_in_input_attaches_it_and_deduplicates(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, &[]);
-        cx.update(|window, cx| {
-            crate::ui::bind_keys(cx);
-            window.focus(&view.focus_handle(cx), cx);
-        });
         let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]);
         cx.write_to_clipboard(ClipboardItem::new_image(&png));
 
-        cx.dispatch_action(Paste);
-        cx.dispatch_action(Paste);
+        cx.simulate_keystrokes("secondary-v");
+        cx.simulate_keystrokes("shift-insert");
         view.read_with(cx, |view, _| {
             assert_eq!(view.attachments.len(), 1);
             assert_eq!(view.attachments[0].file.mime_type(), "image/png");
@@ -2001,7 +2013,7 @@ mod tests {
         // A second distinct image attaches alongside the first.
         let jpg = Image::from_bytes(ImageFormat::Jpeg, vec![0xff, 0xd8, 0xff, 0xe0]);
         cx.write_to_clipboard(ClipboardItem::new_image(&jpg));
-        cx.dispatch_action(Paste);
+        cx.simulate_keystrokes("secondary-v");
         view.read_with(cx, |view, _| {
             assert_eq!(view.attachments.len(), 2);
             assert_eq!(view.attachments[1].file.mime_type(), "image/jpeg");
@@ -2010,7 +2022,7 @@ mod tests {
         // An unsupported clipboard image format reports a clear notice.
         let bmp = Image::from_bytes(ImageFormat::Bmp, vec![b'B', b'M', 1, 2]);
         cx.write_to_clipboard(ClipboardItem::new_image(&bmp));
-        cx.dispatch_action(Paste);
+        cx.simulate_keystrokes("secondary-v");
         view.read_with(cx, |view, _| {
             assert_eq!(view.attachments.len(), 2);
             assert!(
@@ -2025,28 +2037,28 @@ mod tests {
     fn pasting_with_chat_focused_handles_text_and_images(cx: &mut TestAppContext) {
         let (view, cx) = open(cx, &[]);
         cx.update(|window, cx| {
-            crate::ui::bind_keys(cx);
             let room_focus = view.read(cx).room_focus.clone();
             window.focus(&room_focus, cx);
         });
 
-        // Pasting text while the chat container is focused inserts it and focuses the composer.
-        cx.write_to_clipboard(ClipboardItem::new_string("hello\nworld".into()));
-        cx.dispatch_action(Paste);
+        // Pasting text while the chat container is focused inserts it (normalizing CRLF) and
+        // focuses the composer.
+        cx.write_to_clipboard(ClipboardItem::new_string("hello\r\nworld".into()));
+        cx.simulate_keystrokes("secondary-v");
         cx.update(|window, cx| {
             let view = view.read(cx);
             assert_eq!(view.draft(cx), "hello world");
             assert!(view.input.focus_handle(cx).is_focused(window));
         });
 
-        // Move focus back to room_focus and paste an image.
+        // Move focus back to room_focus and paste an image via Shift+Insert.
         cx.update(|window, cx| {
             let room_focus = view.read(cx).room_focus.clone();
             window.focus(&room_focus, cx);
         });
         let webp = Image::from_bytes(ImageFormat::Webp, vec![b'R', b'I', b'F', b'F', 9, 9]);
         cx.write_to_clipboard(ClipboardItem::new_image(&webp));
-        cx.dispatch_action(Paste);
+        cx.simulate_keystrokes("shift-insert");
         cx.update(|window, cx| {
             let view = view.read(cx);
             assert_eq!(view.attachments.len(), 1);
@@ -2061,10 +2073,43 @@ mod tests {
             window.focus(&room_focus, cx);
         });
         cx.write_to_clipboard(ClipboardItem::new_string("ignored".into()));
-        cx.dispatch_action(Paste);
+        cx.simulate_keystrokes("secondary-v");
         view.read_with(cx, |view, cx| {
             assert_eq!(view.draft(cx), "");
             assert!(view.attachments.is_empty());
         });
+    }
+
+    #[gpui::test]
+    fn pasting_images_respects_max_attachments_with_inflight_file_reads(cx: &mut TestAppContext) {
+        let dir =
+            std::env::temp_dir().join(format!("openpickle-paste-limit-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let note = dir.join("late.txt");
+        std::fs::write(&note, "hello").unwrap();
+
+        let (view, cx) = open(cx, &[]);
+        // Fill 9 slots with distinct pasted images.
+        for i in 0..(MAX_ATTACHMENTS - 1) {
+            let img = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', i as u8]);
+            cx.write_to_clipboard(ClipboardItem::new_image(&img));
+            cx.simulate_keystrokes("secondary-v");
+        }
+        // Start an async file read for slot 10, then paste an image before it finishes.
+        view.update(cx, |view, cx| view.add_files(vec![note.clone()], cx));
+        let tenth = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', 99]);
+        cx.write_to_clipboard(ClipboardItem::new_image(&tenth));
+        cx.simulate_keystrokes("secondary-v");
+        cx.run_until_parked();
+
+        view.read_with(cx, |view, _| {
+            assert_eq!(view.attachments.len(), MAX_ATTACHMENTS);
+            assert!(
+                view.attachment_notice
+                    .as_ref()
+                    .is_some_and(|notice| notice.contains("At most"))
+            );
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
