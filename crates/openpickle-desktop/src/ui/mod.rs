@@ -191,7 +191,10 @@ fn own_face(picture: Option<ImageSource>, size: f32) -> impl IntoElement {
         .flex_none()
         .rounded_full()
         .overflow_hidden()
-        .bg(theme::color(theme::TEXT));
+        .bg(gpui::rgb(0xffffff))
+        .when(theme::is_light_mode(), |disc| {
+            disc.border_1().border_color(theme::color(theme::HAIRLINE))
+        });
     match picture {
         Some(source) => disc.child(
             img(source)

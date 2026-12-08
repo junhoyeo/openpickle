@@ -10,6 +10,8 @@
 
 set -euo pipefail
 
+export XDG_RUNTIME_DIR="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}"
+
 if command -v openpickle >/dev/null 2>&1; then
   openpickle --reload-theme 2>/dev/null || true
 elif [[ -x "$HOME/.local/bin/openpickle" ]]; then

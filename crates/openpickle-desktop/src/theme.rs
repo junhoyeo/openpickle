@@ -1,17 +1,28 @@
 //! Colors and sizes of the chat screen, read off the Figma frames (440 pt wide, dark).
 //!
-//! On Linux / Omarchy, when an active Omarchy `colors.toml` theme is present (or configured via
-//! `OPENPICKLE_OMARCHY_THEME`), [`color`] and [`alpha`] transparently map the semantic palette
-//! constants onto the active dark or light theme and update live when the theme changes.
+//! Theme precedence:
+//! 1. Explicit `OPENPICKLE_OMARCHY_THEME` env override (`off`/`default`/`none` opts out of Omarchy;
+//!    a file path loads that `colors.toml` or `openpickle.toml`).
+//! 2. On Linux / Omarchy, an active theme under `$XDG_STATE_HOME/omarchy/current/theme/` (falling
+//!    back to `$XDG_CONFIG_HOME/omarchy/current/theme/`): reads `colors.toml` (with full
+//!    `omarchy-theme-color` alias & `light.mode` compatibility) and applies any optional
+//!    `openpickle.toml` overrides generated from `~/.config/omarchy/themed/openpickle.toml.tpl`.
+//! 3. Otherwise, follows the OS light/dark appearance via [`attach_window_appearance`] (using
+//!    [`ThemePalette::default_light`] in light mode and the original Figma dark constants in dark
+//!    mode).
 
 use std::{
     collections::HashMap,
     fs,
     path::{Path, PathBuf},
-    sync::RwLock,
+    sync::{
+        RwLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::SystemTime,
 };
 
-use gpui::{Hsla, Pixels, Rgba, px, rgb, rgba};
+use gpui::{Hsla, Pixels, Rgba, Window, WindowAppearance, px, rgb, rgba};
 
 pub const PAGE: u32 = 0x101113;
 pub const SURFACE: u32 = 0x25272d;
@@ -35,9 +46,12 @@ pub const TILE: u32 = 0x2f3137;
 pub const CARD: u32 = 0x1b1d22;
 pub const SHEET: u32 = 0x33363f;
 
-/// Additional literal accents used in a couple of views so Omarchy themes remap them cleanly.
+/// Additional literal accents used in a couple of views so light & Omarchy themes remap cleanly
+/// while leaving the default Figma dark palette pixel-identical.
 const EXPLORE_SUBTLE_TEXT: u32 = 0xc9cdd6;
 const INVITE_BADGE_SURFACE: u32 = 0x363a43;
+const TASK_RUNNING_ACCENT: u32 = 0x5799f5;
+const TICKET_HALF_ACCENT: u32 = 0xc547ef;
 
 /// The system font; Hangul falls back to the system's Korean face.
 #[cfg(target_os = "windows")]
@@ -48,7 +62,7 @@ pub const FONT: &str = ".SystemUIFont";
 pub const FONT: &str = "sans-serif";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct OmarchyPalette {
+pub struct ThemePalette {
     pub page: u32,
     pub surface: u32,
     pub surface_inset: u32,
@@ -60,6 +74,7 @@ pub struct OmarchyPalette {
     pub text_faint: u32,
     pub placeholder: u32,
     pub link: u32,
+    pub secondary_accent: u32,
     pub mine: u32,
     pub danger: u32,
     pub call_end: u32,
@@ -70,59 +85,173 @@ pub struct OmarchyPalette {
     pub light_mode: bool,
 }
 
+/// Backward-compatible alias for [`ThemePalette`].
+pub type OmarchyPalette = ThemePalette;
+
+/// Built-in light palette used when the OS requests light mode and no Omarchy theme is active.
+const DEFAULT_LIGHT: ThemePalette = ThemePalette {
+    page: 0xf4f5f7,
+    surface: 0xe6e8ee,
+    surface_inset: 0xdce0e8,
+    chrome: 0xffffff,
+    chrome_selected: 0xd8dce5,
+    hairline: 0xd0d5df,
+    text: 0x14161a,
+    text_muted: 0x4f5563,
+    text_faint: 0x686f80,
+    placeholder: 0x7c8394,
+    link: 0x2563eb,
+    secondary_accent: 0x9333ea,
+    mine: 0x8ee07b,
+    danger: 0xc92a2a,
+    call_end: 0xd93025,
+    tile: 0xe2e6ee,
+    card: 0xffffff,
+    sheet: 0xffffff,
+    overlay_fg: 0x000000,
+    light_mode: true,
+};
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct FileStamp {
+    path: PathBuf,
+    len: u64,
+    modified: Option<SystemTime>,
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+}
+
+impl FileStamp {
+    fn of(path: &Path) -> Option<Self> {
+        let meta = fs::metadata(path).ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        #[cfg(unix)]
+        let (dev, ino) = {
+            use std::os::unix::fs::MetadataExt;
+            (meta.dev(), meta.ino())
+        };
+        Some(Self {
+            path: path.to_path_buf(),
+            len: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            dev,
+            #[cfg(unix)]
+            ino,
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ThemeFingerprint {
+    colors: Option<FileStamp>,
+    override_file: Option<FileStamp>,
+    light_mode_marker: bool,
+    generation: Option<FileStamp>,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OmarchyState {
-    raw: String,
-    palette: OmarchyPalette,
+    fingerprint: ThemeFingerprint,
+    palette: ThemePalette,
 }
 
 static OMARCHY: RwLock<Option<OmarchyState>> = RwLock::new(None);
+static SYSTEM_LIGHT: AtomicBool = AtomicBool::new(false);
 
-impl OmarchyPalette {
-    /// Parses an Omarchy `colors.toml` file (e.g. `~/.local/state/omarchy/current/theme/colors.toml`).
-    pub fn parse_toml(content: &str) -> Option<Self> {
-        let mut raw_values = HashMap::<String, String>::new();
-        for line in content.lines() {
-            let line = line.trim();
-            if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
-                continue;
-            }
-            let Some((key, value)) = line.split_once('=') else {
-                continue;
-            };
-            let key = key.trim().to_ascii_lowercase();
-            let value = strip_toml_comment(value.trim()).trim();
-            let unquoted = value
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
-                .unwrap_or(value);
-            raw_values.insert(key, unquoted.trim().to_owned());
+fn parse_kv_toml(content: &str) -> HashMap<String, String> {
+    let mut raw_values = HashMap::<String, String>::new();
+    for line in content.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') || line.starts_with('[') {
+            continue;
         }
+        let Some((key, value)) = line.split_once('=') else {
+            continue;
+        };
+        let key = key
+            .trim()
+            .trim_matches('"')
+            .trim_matches('\'')
+            .to_ascii_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        let value = strip_toml_comment(value.trim()).trim();
+        let unquoted = value
+            .strip_prefix('"')
+            .and_then(|v| v.strip_suffix('"'))
+            .or_else(|| value.strip_prefix('\'').and_then(|v| v.strip_suffix('\'')))
+            .unwrap_or(value);
+        raw_values.insert(key, unquoted.trim().to_owned());
+    }
+    raw_values
+}
 
-        let hex = |key: &str| raw_values.get(key).and_then(|v| parse_hex_color(v));
+impl ThemePalette {
+    /// Returns the built-in light palette used on non-Omarchy systems in light mode.
+    pub const fn default_light() -> Self {
+        DEFAULT_LIGHT
+    }
 
-        let background = hex("background")?;
-        let foreground = hex("foreground")?;
-        let light_mode = match raw_values.get("mode").map(|s| s.to_ascii_lowercase()) {
-            Some(mode) if mode == "light" => true,
-            Some(mode) if mode == "dark" => false,
-            _ => relative_luminance(background) > 0.45,
+    /// Parses an Omarchy `colors.toml` string into a [`ThemePalette`].
+    pub fn parse_toml(content: &str) -> Option<Self> {
+        Self::parse_toml_in(content, None)
+    }
+
+    /// Parses an Omarchy `colors.toml` string with optional sibling directory context (for legacy
+    /// `light.mode` marker files, matching `basecamp/omarchy/bin/omarchy-theme-color`).
+    pub fn parse_toml_in(content: &str, theme_dir: Option<&Path>) -> Option<Self> {
+        let raw_values = parse_kv_toml(content);
+        let hex = |keys: &[&str]| {
+            keys.iter()
+                .find_map(|k| raw_values.get(*k).and_then(|v| parse_hex_color(v)))
         };
 
-        let dark_bg = hex("dark_background");
-        let darker_bg = hex("darker_background");
-        let lighter_bg = hex("lighter_background");
-        let selection = hex("selection").or_else(|| hex("selection_background"));
-        let muted = hex("muted").or_else(|| hex("color8"));
-        let dark_fg = hex("dark_foreground");
-        let light_fg = hex("light_foreground");
-        let accent = hex("accent");
-        let blue = hex("blue").or_else(|| hex("color4"));
-        let cyan = hex("cyan").or_else(|| hex("color6"));
-        let green = hex("green").or_else(|| hex("color2"));
-        let red = hex("red").or_else(|| hex("color1"));
-        let orange = hex("orange").or_else(|| hex("color3"));
+        // Canonical keys -> legacy short aliases -> ANSI colorN fallbacks (mirrors omarchy-theme-color).
+        let background = hex(&["background", "bg", "color0"])?;
+        let foreground = hex(&["foreground", "fg", "color7"])?;
+
+        // Mode precedence: `mode` -> legacy `theme_type` -> sibling `light.mode` file -> luminance.
+        let mode_str = raw_values
+            .get("mode")
+            .or_else(|| raw_values.get("theme_type"))
+            .map(|s| s.to_ascii_lowercase());
+        let has_light_marker = theme_dir.is_some_and(|dir| dir.join("light.mode").is_file());
+        let light_mode = match mode_str.as_deref() {
+            Some("light") => true,
+            Some("dark") => false,
+            _ if has_light_marker => true,
+            _ => is_light_background(background),
+        };
+
+        let dark_bg = hex(&["dark_background", "dark_bg"]);
+        let darker_bg = hex(&["darker_background", "darker_bg"]);
+        let lighter_bg = hex(&["lighter_background", "lighter_bg"]);
+        let selection = hex(&["selection", "selection_background"]);
+        let muted = hex(&["muted", "color8"]);
+        let dark_fg = hex(&["dark_foreground", "dark_fg", "color8"]);
+        let light_fg = hex(&["light_foreground", "light_fg"]);
+        let accent = hex(&["accent"]);
+        let blue = hex(&["blue", "color4"]);
+        let cyan = hex(&["cyan", "color6"]);
+        let green = hex(&["green", "color2"]);
+        let red = hex(&["red", "color1"]);
+        let orange = hex(&["orange", "yellow", "color3"]);
+        let magenta = hex(&["magenta", "purple", "color5"]);
+
+        let page = background;
+        let page_lum = relative_luminance(page);
+        let text = ensure_contrast(
+            foreground,
+            page,
+            if light_mode { 0x000000 } else { 0xffffff },
+            6.5,
+        );
 
         let (
             surface,
@@ -138,19 +267,61 @@ impl OmarchyPalette {
             sheet,
             overlay_fg,
         ) = if light_mode {
-            let surface = dark_bg.unwrap_or_else(|| blend(background, foreground, 0.07));
-            let surface_inset = dark_bg.unwrap_or_else(|| blend(background, foreground, 0.04));
-            let chrome = darker_bg
-                .or(dark_bg)
-                .unwrap_or_else(|| blend(background, foreground, 0.06));
-            let chrome_selected = selection.unwrap_or_else(|| blend(background, foreground, 0.14));
-            let hairline = blend(background, muted.unwrap_or(foreground), 0.24);
-            let text_muted = light_fg.unwrap_or_else(|| blend(foreground, background, 0.30));
-            let text_faint = muted.unwrap_or_else(|| blend(foreground, background, 0.46));
-            let placeholder = blend(foreground, background, 0.58);
-            let tile = darker_bg.unwrap_or_else(|| blend(background, foreground, 0.10));
-            let card = lighter_bg.unwrap_or_else(|| blend(background, 0xffffff, 0.65));
-            let sheet = lighter_bg.unwrap_or_else(|| blend(background, 0xffffff, 0.80));
+            let is_near_white_page = page_lum >= 0.96;
+            let surface = if is_near_white_page {
+                darker_bg
+                    .filter(|&c| contrast_ratio(c, page) >= 1.12)
+                    .unwrap_or_else(|| blend(page, text, 0.08))
+            } else {
+                dark_bg
+                    .filter(|&c| contrast_ratio(c, page) >= 1.05)
+                    .unwrap_or_else(|| blend(page, text, 0.06))
+            };
+            let surface_inset = darker_bg
+                .filter(|&c| contrast_ratio(c, surface) >= 1.04)
+                .unwrap_or_else(|| blend(surface, text, 0.05));
+            // On tinted light pages (Latte, Flexoki, Rose Pine, Lupine) floating pills and cards
+            // elevate toward white; on a pure white page they step slightly darker to stay distinct
+            // from both the pure white page and the slightly deeper `surface` tiles.
+            // Omarchy's built-in light themes set `lighter_background` darker than `background`
+            // (e.g. `#dce0e8` or `#c0c0c0`), so only use it when truly lighter.
+            let elevated_lighter = lighter_bg.filter(|&c| relative_luminance(c) > page_lum + 0.015);
+            let near_white_card = dark_bg
+                .filter(|&c| c != surface && contrast_ratio(c, page) >= 1.05)
+                .unwrap_or_else(|| blend(page, text, 0.04));
+            let chrome = if is_near_white_page {
+                near_white_card
+            } else {
+                elevated_lighter.unwrap_or_else(|| blend(page, 0xffffff, 0.85))
+            };
+            let chrome_selected = selection
+                .filter(|&c| contrast_ratio(c, chrome) >= 1.12)
+                .unwrap_or_else(|| blend(chrome, text, 0.12));
+            let card = if is_near_white_page {
+                near_white_card
+            } else {
+                elevated_lighter.unwrap_or_else(|| blend(page, 0xffffff, 0.72))
+            };
+            let sheet = if is_near_white_page {
+                0xffffff
+            } else {
+                elevated_lighter.unwrap_or_else(|| blend(page, 0xffffff, 0.90))
+            };
+            let tile = darker_bg
+                .filter(|&c| contrast_ratio(c, page) >= 1.08)
+                .unwrap_or_else(|| blend(page, text, 0.10));
+            let raw_hairline = blend(page, muted.unwrap_or(text), 0.30);
+            let hairline = ensure_contrast(raw_hairline, chrome, text, 1.18);
+
+            let raw_muted = light_fg
+                .filter(|&c| c != foreground && contrast_ratio(c, foreground) >= 1.12)
+                .unwrap_or_else(|| blend(text, page, 0.32));
+            let text_muted = ensure_contrast_pair(raw_muted, page, surface, text, 4.5);
+
+            let raw_faint = dark_fg.or(muted).unwrap_or_else(|| blend(text, page, 0.48));
+            let text_faint = ensure_contrast_pair(raw_faint, page, surface, text, 3.2);
+
+            let placeholder = ensure_contrast(blend(text, chrome, 0.56), chrome, text, 2.8);
             (
                 surface,
                 surface_inset,
@@ -166,17 +337,36 @@ impl OmarchyPalette {
                 0x000000,
             )
         } else {
-            let surface = lighter_bg.unwrap_or_else(|| blend(background, foreground, 0.10));
-            let surface_inset = darker_bg.unwrap_or_else(|| blend(background, foreground, 0.05));
-            let chrome = dark_bg.unwrap_or_else(|| blend(background, 0x000000, 0.16));
-            let chrome_selected = selection.unwrap_or_else(|| blend(surface, foreground, 0.14));
-            let hairline = blend(background, muted.unwrap_or(foreground), 0.36);
-            let text_muted = dark_fg.unwrap_or_else(|| blend(foreground, background, 0.28));
-            let text_faint = muted.unwrap_or_else(|| blend(foreground, background, 0.44));
-            let placeholder = blend(foreground, background, 0.62);
-            let tile = blend(surface, foreground, 0.06);
-            let card = blend(background, foreground, 0.06);
-            let sheet = blend(surface, foreground, 0.12);
+            // Some dark themes (e.g. Solitude, Last Horizon) set `lighter_background == background`.
+            let surface = lighter_bg
+                .filter(|&c| {
+                    relative_luminance(c) > page_lum + 0.006 && contrast_ratio(c, page) >= 1.10
+                })
+                .unwrap_or_else(|| blend(page, text, 0.10));
+            let surface_inset = darker_bg
+                .filter(|&c| contrast_ratio(c, surface) >= 1.08)
+                .unwrap_or_else(|| blend(page, text, 0.04));
+            let chrome = dark_bg
+                .filter(|&c| contrast_ratio(c, page) >= 1.02)
+                .unwrap_or_else(|| blend(page, 0x000000, 0.16));
+            let chrome_selected = selection
+                .filter(|&c| contrast_ratio(c, chrome) >= 1.15)
+                .unwrap_or_else(|| blend(surface, text, 0.14));
+            let card = blend(page, surface, 0.60);
+            let sheet = blend(surface, text, 0.10);
+            let tile = blend(surface, text, 0.06);
+            let raw_hairline = blend(page, muted.unwrap_or(text), 0.42);
+            let hairline = ensure_contrast(raw_hairline, chrome, text, 1.25);
+
+            let raw_muted = light_fg
+                .filter(|&c| relative_luminance(c) < relative_luminance(text))
+                .unwrap_or_else(|| blend(text, page, 0.26));
+            let text_muted = ensure_contrast_pair(raw_muted, page, surface, text, 4.5);
+
+            let raw_faint = dark_fg.or(muted).unwrap_or_else(|| blend(text, page, 0.42));
+            let text_faint = ensure_contrast_pair(raw_faint, page, surface, text, 3.2);
+
+            let placeholder = ensure_contrast(blend(text, chrome, 0.56), chrome, text, 2.8);
             (
                 surface,
                 surface_inset,
@@ -193,25 +383,37 @@ impl OmarchyPalette {
             )
         };
 
-        let link = accent.or(blue).or(cyan).unwrap_or(LINK);
+        let raw_link = accent.or(blue).or(cyan).unwrap_or(LINK);
+        let link = ensure_contrast_pair(raw_link, page, surface, text, 4.0);
+        let raw_secondary = magenta.or(accent).unwrap_or(TICKET_HALF_ACCENT);
+        let secondary_accent = ensure_contrast_pair(raw_secondary, page, surface, text, 3.8);
         let raw_mine = green.or(accent).unwrap_or(MINE);
         // Outgoing chat bubbles draw black (`ON_MINE`) text; ensure >= 4.5:1 contrast.
         let mine = ensure_dark_text_contrast(raw_mine);
-        let danger = red.unwrap_or(DANGER);
-        let call_end = red.or(orange).unwrap_or(CALL_END);
+        let raw_danger = red.unwrap_or(DANGER);
+        let danger = ensure_contrast_pair(
+            ensure_contrast(raw_danger, page, text, 4.5),
+            surface,
+            card,
+            text,
+            4.5,
+        );
+        let raw_call_end = red.or(orange).unwrap_or(CALL_END);
+        let call_end = ensure_contrast_pair(raw_call_end, chrome, page, text, 4.5);
 
         Some(Self {
-            page: background,
+            page,
             surface,
             surface_inset,
             chrome,
             chrome_selected,
             hairline,
-            text: foreground,
+            text,
             text_muted,
             text_faint,
             placeholder,
             link,
+            secondary_accent,
             mine,
             danger,
             call_end,
@@ -221,6 +423,62 @@ impl OmarchyPalette {
             overlay_fg,
             light_mode,
         })
+    }
+
+    /// Applies explicit semantic overrides from an `openpickle.toml` file (e.g. generated by
+    /// Omarchy from `~/.config/omarchy/themed/openpickle.toml.tpl` or placed inside a theme dir).
+    pub fn apply_override_toml(&mut self, content: &str) -> bool {
+        let raw = parse_kv_toml(content);
+        let hex = |key: &str| raw.get(key).and_then(|v| parse_hex_color(v));
+        let mut applied = false;
+
+        if let Some(mode) = raw
+            .get("mode")
+            .or_else(|| raw.get("theme_type"))
+            .map(|s| s.to_ascii_lowercase())
+        {
+            match mode.as_str() {
+                "light" => {
+                    self.light_mode = true;
+                    self.overlay_fg = 0x000000;
+                    applied = true;
+                }
+                "dark" => {
+                    self.light_mode = false;
+                    self.overlay_fg = 0xffffff;
+                    applied = true;
+                }
+                _ => {}
+            }
+        }
+        macro_rules! set_hex {
+            ($field:ident, $key:literal) => {
+                if let Some(val) = hex($key) {
+                    self.$field = val;
+                    applied = true;
+                }
+            };
+        }
+        set_hex!(page, "page");
+        set_hex!(surface, "surface");
+        set_hex!(surface_inset, "surface_inset");
+        set_hex!(chrome, "chrome");
+        set_hex!(chrome_selected, "chrome_selected");
+        set_hex!(hairline, "hairline");
+        set_hex!(text, "text");
+        set_hex!(text_muted, "text_muted");
+        set_hex!(text_faint, "text_faint");
+        set_hex!(placeholder, "placeholder");
+        set_hex!(link, "link");
+        set_hex!(secondary_accent, "secondary_accent");
+        set_hex!(mine, "mine");
+        set_hex!(danger, "danger");
+        set_hex!(call_end, "call_end");
+        set_hex!(tile, "tile");
+        set_hex!(card, "card");
+        set_hex!(sheet, "sheet");
+        set_hex!(overlay_fg, "overlay_fg");
+        applied
     }
 
     pub fn resolve_hex(&self, hex: u32) -> u32 {
@@ -235,7 +493,8 @@ impl OmarchyPalette {
             TEXT_MUTED | EXPLORE_SUBTLE_TEXT => self.text_muted,
             TEXT_FAINT => self.text_faint,
             PLACEHOLDER => self.placeholder,
-            LINK => self.link,
+            LINK | TASK_RUNNING_ACCENT => self.link,
+            TICKET_HALF_ACCENT => self.secondary_accent,
             MINE => self.mine,
             DANGER => self.danger,
             CALL_END => self.call_end,
@@ -292,6 +551,14 @@ fn blend(base: u32, target: u32, t: f32) -> u32 {
     join_rgb(r1 + (r2 - r1) * t, g1 + (g2 - g1) * t, b1 + (b2 - b1) * t)
 }
 
+fn is_light_background(hex: u32) -> bool {
+    let r = (hex >> 16) & 0xff;
+    let g = (hex >> 8) & 0xff;
+    let b = hex & 0xff;
+    // Matches `omarchy-theme-color` (`r + g + b > 382`) alongside perceptual luminance.
+    (r + g + b) > 382 || relative_luminance(hex) > 0.45
+}
+
 fn relative_luminance(hex: u32) -> f32 {
     let linearize = |c: f32| {
         if c <= 0.03928 {
@@ -304,13 +571,40 @@ fn relative_luminance(hex: u32) -> f32 {
     0.2126 * linearize(r) + 0.7152 * linearize(g) + 0.0722 * linearize(b)
 }
 
+fn contrast_ratio(a: u32, b: u32) -> f32 {
+    let l1 = relative_luminance(a);
+    let l2 = relative_luminance(b);
+    let (hi, lo) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn ensure_contrast(color: u32, bg: u32, target: u32, min_ratio: f32) -> u32 {
+    if contrast_ratio(color, bg) >= min_ratio {
+        return color;
+    }
+    let mut current = color;
+    for step in 1..=20 {
+        let candidate = blend(color, target, step as f32 * 0.05);
+        current = candidate;
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            break;
+        }
+    }
+    current
+}
+
+fn ensure_contrast_pair(color: u32, bg1: u32, bg2: u32, target: u32, min_ratio: f32) -> u32 {
+    let c = ensure_contrast(color, bg1, target, min_ratio);
+    ensure_contrast(c, bg2, target, min_ratio)
+}
+
 fn ensure_dark_text_contrast(hex: u32) -> u32 {
     if relative_luminance(hex) >= 0.36 {
         return hex;
     }
     let mut current = hex;
-    for step in 1..=10 {
-        let candidate = blend(hex, 0xffffff, step as f32 * 0.08);
+    for step in 1..=16 {
+        let candidate = blend(hex, 0xffffff, step as f32 * 0.05);
         current = candidate;
         if relative_luminance(candidate) >= 0.38 {
             break;
@@ -319,11 +613,33 @@ fn ensure_dark_text_contrast(hex: u32) -> u32 {
     current
 }
 
-fn omarchy_colors_path_from(
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct OmarchyPaths {
+    colors: Option<PathBuf>,
+    override_file: Option<PathBuf>,
+    theme_dir: Option<PathBuf>,
+    generation: Option<PathBuf>,
+}
+
+fn omarchy_base_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
+    #[cfg(target_os = "linux")]
+    {
+        (
+            dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local/state"))),
+            dirs::config_dir(),
+        )
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        (None, None)
+    }
+}
+
+fn omarchy_paths_from(
     env_override: Option<&str>,
     state_dir: Option<&Path>,
     config_dir: Option<&Path>,
-) -> Option<PathBuf> {
+) -> Option<OmarchyPaths> {
     if let Some(raw) = env_override {
         let trimmed = raw.trim();
         if trimmed.is_empty()
@@ -334,28 +650,74 @@ fn omarchy_colors_path_from(
         {
             return None;
         }
-        return Some(PathBuf::from(trimmed));
+        let path = PathBuf::from(trimmed);
+        let dir = path.parent().map(Path::to_path_buf);
+        let is_override_only = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("openpickle.toml"));
+        return Some(if is_override_only {
+            OmarchyPaths {
+                colors: dir
+                    .as_ref()
+                    .map(|d| d.join("colors.toml"))
+                    .filter(|p| p.is_file()),
+                override_file: Some(path),
+                theme_dir: dir,
+                generation: None,
+            }
+        } else {
+            OmarchyPaths {
+                override_file: dir
+                    .as_ref()
+                    .map(|d| d.join("openpickle.toml"))
+                    .filter(|p| p.is_file()),
+                colors: Some(path),
+                theme_dir: dir,
+                generation: None,
+            }
+        });
     }
+
     for base in [state_dir, config_dir].into_iter().flatten() {
-        let candidate = base.join("omarchy/current/theme/colors.toml");
-        if candidate.is_file() {
-            return Some(candidate);
+        let theme_dir = base.join("omarchy/current/theme");
+        let colors = theme_dir.join("colors.toml");
+        let override_file = theme_dir.join("openpickle.toml");
+        if colors.is_file() || override_file.is_file() {
+            let generation = base.join("omarchy/current/theme.generation");
+            return Some(OmarchyPaths {
+                colors: colors.is_file().then_some(colors),
+                override_file: override_file.is_file().then_some(override_file),
+                theme_dir: Some(theme_dir),
+                generation: generation.is_file().then_some(generation),
+            });
         }
     }
     None
 }
 
+fn omarchy_colors_path_from(
+    env_override: Option<&str>,
+    state_dir: Option<&Path>,
+    config_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    omarchy_paths_from(env_override, state_dir, config_dir).and_then(|p| p.colors)
+}
+
+fn is_omarchy_swapping_in(state_dir: Option<&Path>, config_dir: Option<&Path>) -> bool {
+    [state_dir, config_dir].into_iter().flatten().any(|base| {
+        base.join("omarchy/current/next-theme/colors.toml")
+            .is_file()
+            || base
+                .join("omarchy/current/next-theme/openpickle.toml")
+                .is_file()
+    })
+}
+
 /// Resolves the active Omarchy `colors.toml` path, if any.
 pub fn omarchy_colors_path() -> Option<PathBuf> {
     let env_override = std::env::var("OPENPICKLE_OMARCHY_THEME").ok();
-    #[cfg(target_os = "linux")]
-    let (state_dir, config_dir) = (
-        dirs::state_dir().or_else(|| dirs::home_dir().map(|h| h.join(".local/state"))),
-        dirs::config_dir(),
-    );
-    #[cfg(not(target_os = "linux"))]
-    let (state_dir, config_dir): (Option<PathBuf>, Option<PathBuf>) = (None, None);
-
+    let (state_dir, config_dir) = omarchy_base_dirs();
     omarchy_colors_path_from(
         env_override.as_deref(),
         state_dir.as_deref(),
@@ -363,29 +725,275 @@ pub fn omarchy_colors_path() -> Option<PathBuf> {
     )
 }
 
-/// Reloads the Omarchy palette from disk if present. Returns `true` when the active palette
-/// changed so callers can repaint open windows.
+fn load_palette_from_paths(paths: &OmarchyPaths) -> Option<ThemePalette> {
+    let mut palette = paths
+        .colors
+        .as_deref()
+        .and_then(|p| fs::read_to_string(p).ok())
+        .and_then(|raw| ThemePalette::parse_toml_in(&raw, paths.theme_dir.as_deref()));
+
+    if let Some(override_path) = paths.override_file.as_deref()
+        && let Ok(override_raw) = fs::read_to_string(override_path)
+    {
+        if let Some(ref mut base) = palette {
+            base.apply_override_toml(&override_raw);
+        } else {
+            // Allow standalone `openpickle.toml` overrides when `colors.toml` is absent.
+            let mut standalone = DEFAULT_LIGHT;
+            if standalone.apply_override_toml(&override_raw) {
+                palette = Some(standalone);
+            }
+        }
+    }
+    palette
+}
+
+/// Reloads the Omarchy palette from disk if its metadata changed. Returns `true` when the active
+/// palette changed so callers can repaint open windows.
 pub fn reload_omarchy() -> bool {
-    let raw = omarchy_colors_path().and_then(|path| fs::read_to_string(path).ok());
+    let env_override = std::env::var("OPENPICKLE_OMARCHY_THEME").ok();
+    let (state_dir, config_dir) = omarchy_base_dirs();
+
+    let paths = omarchy_paths_from(
+        env_override.as_deref(),
+        state_dir.as_deref(),
+        config_dir.as_deref(),
+    );
+    let Some(paths) = paths else {
+        // `omarchy-theme-set` swaps themes by `rm -rf current/theme && mv current/next-theme
+        // current/theme`. If we wake right inside that window, keep the previous theme instead of
+        // flashing back to the default palette.
+        if env_override.is_none()
+            && is_omarchy_swapping_in(state_dir.as_deref(), config_dir.as_deref())
+        {
+            return false;
+        }
+        let Ok(mut guard) = OMARCHY.write() else {
+            return false;
+        };
+        if guard.is_none() {
+            return false;
+        }
+        *guard = None;
+        return true;
+    };
+
+    let fingerprint = ThemeFingerprint {
+        colors: paths.colors.as_deref().and_then(FileStamp::of),
+        override_file: paths.override_file.as_deref().and_then(FileStamp::of),
+        light_mode_marker: paths
+            .theme_dir
+            .as_deref()
+            .is_some_and(|dir| dir.join("light.mode").is_file()),
+        generation: paths.generation.as_deref().and_then(FileStamp::of),
+    };
+
     if let Ok(guard) = OMARCHY.read()
-        && guard.as_ref().map(|s| s.raw.as_str()) == raw.as_deref()
+        && guard.as_ref().map(|s| &s.fingerprint) == Some(&fingerprint)
     {
         return false;
     }
 
-    let next = raw.and_then(|raw| {
-        let palette = OmarchyPalette::parse_toml(&raw)?;
-        Some(OmarchyState { raw, palette })
+    let next = load_palette_from_paths(&paths).map(|palette| OmarchyState {
+        fingerprint,
+        palette,
     });
 
     let Ok(mut guard) = OMARCHY.write() else {
         return false;
     };
-    if *guard == next {
-        return false;
-    }
+    let palette_changed = guard.as_ref().map(|s| &s.palette) != next.as_ref().map(|s| &s.palette);
     *guard = next;
-    true
+    palette_changed
+}
+
+/// Syncs the OS light/dark window appearance. Returns `true` when the effective theme changed
+/// (i.e. no Omarchy palette override is active and the light/dark mode flipped).
+pub fn sync_system_appearance(appearance: WindowAppearance) -> bool {
+    let light = matches!(
+        appearance,
+        WindowAppearance::Light | WindowAppearance::VibrantLight
+    );
+    let prev = SYSTEM_LIGHT.swap(light, Ordering::Relaxed);
+    prev != light && !is_omarchy_active()
+}
+
+/// Binds a window's initial OS light/dark appearance and subscribes to live OS theme changes.
+pub fn attach_window_appearance(window: &Window) {
+    sync_system_appearance(window.appearance());
+    window
+        .observe_window_appearance(|window, cx| {
+            if sync_system_appearance(window.appearance()) {
+                // Schedule the refresh on the next event loop turn: GPUI's Wayland backend holds
+                // `client.borrow_mut()` across the XDG portal `WindowAppearance` callback, so a
+                // synchronous `refresh_windows()` or `cx.defer()` re-entrantly borrows `client`.
+                cx.spawn(async move |cx| {
+                    cx.update(|cx| cx.refresh_windows());
+                })
+                .detach();
+            }
+        })
+        .detach();
+}
+
+/// Spawns an event-driven Linux `inotify` watcher for Omarchy theme directory swaps so open
+/// windows repaint immediately on `omarchy theme set` with zero idle disk reads.
+#[cfg(target_os = "linux")]
+pub fn spawn_theme_watcher(cx: &gpui::App) {
+    use futures::StreamExt;
+
+    let (tx, mut rx) = futures::channel::mpsc::unbounded::<()>();
+    std::thread::Builder::new()
+        .name("openpickle-theme-watch".into())
+        .spawn(move || linux_inotify_watch_loop(tx))
+        .ok();
+
+    cx.spawn(async move |cx| {
+        while rx.next().await.is_some() {
+            let changed = cx
+                .background_executor()
+                .spawn(async { reload_omarchy() })
+                .await;
+            if changed {
+                cx.update(|cx| cx.refresh_windows());
+            }
+        }
+    })
+    .detach();
+}
+
+#[cfg(target_os = "linux")]
+fn watch_target_dirs() -> Vec<PathBuf> {
+    let mut dirs_to_watch = Vec::new();
+    if let Ok(raw) = std::env::var("OPENPICKLE_OMARCHY_THEME") {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "off" | "0" | "false" | "default" | "none"
+            )
+            && let Some(parent) = Path::new(trimmed).parent()
+            && parent.is_dir()
+        {
+            dirs_to_watch.push(parent.to_path_buf());
+        }
+        return dirs_to_watch;
+    }
+
+    let (state_dir, config_dir) = omarchy_base_dirs();
+    for base in [state_dir, config_dir].into_iter().flatten() {
+        for rel in ["omarchy/current/theme", "omarchy/current", "omarchy"] {
+            let candidate = base.join(rel);
+            if candidate.is_dir() && !dirs_to_watch.contains(&candidate) {
+                dirs_to_watch.push(candidate);
+            }
+        }
+    }
+    dirs_to_watch
+}
+
+#[cfg(target_os = "linux")]
+fn linux_inotify_watch_loop(tx: futures::channel::mpsc::UnboundedSender<()>) {
+    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
+
+    // SAFETY: inotify_init1 with standard flags returns a new fd or -1.
+    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        // Fallback to lightweight metadata-stat polling if inotify is unavailable.
+        loop {
+            std::thread::sleep(Duration::from_secs(2));
+            if tx.unbounded_send(()).is_err() {
+                break;
+            }
+        }
+        return;
+    }
+
+    let mask = libc::IN_MOVED_TO
+        | libc::IN_CREATE
+        | libc::IN_CLOSE_WRITE
+        | libc::IN_DELETE
+        | libc::IN_DELETE_SELF
+        | libc::IN_MOVE_SELF
+        | libc::IN_ATTRIB;
+
+    let mut active_wds: Vec<(PathBuf, i32)> = Vec::new();
+    let sync_watches = |active_wds: &mut Vec<(PathBuf, i32)>| {
+        let desired = watch_target_dirs();
+        active_wds.retain(|(path, wd)| {
+            if desired.contains(path) {
+                true
+            } else {
+                // SAFETY: removing a valid watch descriptor owned by `fd`.
+                unsafe { libc::inotify_rm_watch(fd, *wd) };
+                false
+            }
+        });
+        for path in desired {
+            if active_wds.iter().any(|(p, _)| p == &path) {
+                continue;
+            }
+            if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
+                // SAFETY: `fd` is a valid inotify fd and `cpath` is NUL-terminated.
+                let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
+                if wd >= 0 {
+                    active_wds.push((path, wd));
+                }
+            }
+        }
+    };
+
+    sync_watches(&mut active_wds);
+
+    let mut buf = [0u8; 4096];
+    let mut pfd = libc::pollfd {
+        fd,
+        events: libc::POLLIN,
+        revents: 0,
+    };
+
+    loop {
+        // 5-second timeout re-syncs watches if `omarchy/current/theme` was recreated.
+        // SAFETY: `pfd` points to a single valid `pollfd` struct.
+        let ready = unsafe { libc::poll(&mut pfd, 1, 5_000) };
+        if ready < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        let mut had_event = false;
+        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            // Drain all pending inotify events.
+            loop {
+                // SAFETY: reading from valid non-blocking inotify `fd` into `buf`.
+                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+                if n <= 0 {
+                    break;
+                }
+                had_event = true;
+            }
+            // Brief coalesce so `rm -rf current/theme && mv next-theme current/theme` settles.
+            std::thread::sleep(Duration::from_millis(25));
+            // Drop stale watch on replaced `current/theme` inode and re-attach to the new inode.
+            for (_, wd) in active_wds.drain(..) {
+                // SAFETY: removing a valid watch descriptor owned by `fd`.
+                unsafe { libc::inotify_rm_watch(fd, wd) };
+            }
+            sync_watches(&mut active_wds);
+        } else {
+            sync_watches(&mut active_wds);
+        }
+
+        if had_event && tx.unbounded_send(()).is_err() {
+            break;
+        }
+    }
+
+    // SAFETY: closing our owned inotify file descriptor.
+    unsafe { libc::close(fd) };
 }
 
 /// Returns `true` when an Omarchy palette override is active.
@@ -393,12 +1001,14 @@ pub fn is_omarchy_active() -> bool {
     OMARCHY.read().ok().is_some_and(|guard| guard.is_some())
 }
 
-/// Returns `true` when the active Omarchy theme is a light theme.
+/// Returns `true` when the active theme (Omarchy or OS system appearance) is light mode.
 pub fn is_light_mode() -> bool {
-    OMARCHY
-        .read()
-        .ok()
-        .is_some_and(|guard| guard.as_ref().is_some_and(|state| state.palette.light_mode))
+    if let Ok(guard) = OMARCHY.read()
+        && let Some(state) = guard.as_ref()
+    {
+        return state.palette.light_mode;
+    }
+    SYSTEM_LIGHT.load(Ordering::Relaxed)
 }
 
 fn resolve(hex: u32) -> u32 {
@@ -406,6 +1016,9 @@ fn resolve(hex: u32) -> u32 {
         && let Some(state) = guard.as_ref()
     {
         return state.palette.resolve_hex(hex);
+    }
+    if SYSTEM_LIGHT.load(Ordering::Relaxed) {
+        return DEFAULT_LIGHT.resolve_hex(hex);
     }
     hex
 }
@@ -478,9 +1091,104 @@ green = "#40a02b"
 red = "#d20f39"
 "##;
 
+    const OMARCHY_CATPPUCCIN_LATTE: &str = r##"
+mode = "light"
+accent = "#1e66f5"
+selection = "#ccd0da"
+muted = "#acb0be"
+background = "#eff1f5"
+dark_background = "#e3e4e8"
+darker_background = "#d7d8dc"
+lighter_background = "#dce0e8"
+foreground = "#4c4f69"
+dark_foreground = "#9ca0b0"
+light_foreground = "#5c5f77"
+bright_foreground = "#4c4f69"
+red = "#d20f39"
+green = "#40a02b"
+blue = "#1e66f5"
+magenta = "#ea76cb"
+"##;
+
+    const OMARCHY_WHITE: &str = r##"
+mode = "light"
+accent = "#6e6e6e"
+selection = "#c0c0c0"
+muted = "#808080"
+background = "#ffffff"
+dark_background = "#f5f5f5"
+darker_background = "#e8e8e8"
+lighter_background = "#c0c0c0"
+foreground = "#000000"
+dark_foreground = "#c0c0c0"
+light_foreground = "#000000"
+bright_foreground = "#000000"
+red = "#2a2a2a"
+green = "#3a3a3a"
+blue = "#1a1a1a"
+magenta = "#2e2e2e"
+"##;
+
+    const OMARCHY_EVERFOREST: &str = r##"
+mode = "dark"
+accent = "#7fbbb3"
+selection = "#3d484d"
+muted = "#475258"
+background = "#2d353b"
+dark_background = "#21272c"
+darker_background = "#181d20"
+lighter_background = "#343f44"
+foreground = "#d3c6aa"
+dark_foreground = "#4f585e"
+light_foreground = "#9da9a0"
+bright_foreground = "#d3c6aa"
+red = "#e67e80"
+green = "#a7c080"
+blue = "#7fbbb3"
+magenta = "#d699b6"
+"##;
+
+    const OMARCHY_SOLITUDE: &str = r##"
+mode = "dark"
+accent = "#798186"
+selection = "#343d41"
+muted = "#4b4e55"
+background = "#101315"
+dark_background = "#0c0e10"
+darker_background = "#080a0b"
+lighter_background = "#101315"
+foreground = "#cacccc"
+dark_foreground = "#4b4e55"
+light_foreground = "#cbc2be"
+bright_foreground = "#a5aeb4"
+red = "#565d60"
+green = "#9fa5a9"
+blue = "#798186"
+magenta = "#aeaeae"
+"##;
+
+    const OMARCHY_FLEXOKI_LIGHT: &str = r##"
+mode = "light"
+accent = "#205EA6"
+selection = "#CECDC3"
+muted = "#B7B5AC"
+background = "#FFFCF0"
+dark_background = "#f2efe4"
+darker_background = "#e5e2d8"
+lighter_background = "#E6E4D9"
+foreground = "#100F0F"
+dark_foreground = "#878580"
+light_foreground = "#403E3C"
+bright_foreground = "#100F0F"
+red = "#D14D41"
+green = "#879A39"
+blue = "#205EA6"
+magenta = "#CE5D97"
+"##;
+
     #[test]
     fn parses_dark_omarchy_theme() {
-        let palette = OmarchyPalette::parse_toml(TOKYO_NIGHT).expect("tokyo night");
+        let palette = ThemePalette::parse_toml(TOKYO_NIGHT).expect("tokyo night");
         assert!(!palette.light_mode);
         assert_eq!(palette.resolve_hex(PAGE), 0x1a1b26);
         assert_eq!(palette.resolve_hex(CHROME), 0x16161e);
@@ -495,23 +1203,179 @@ red = "#d20f39"
 
     #[test]
     fn parses_light_omarchy_theme_and_flips_overlay_and_contrast() {
-        let palette = OmarchyPalette::parse_toml(CATPPUCCIN_LATTE).expect("catppuccin latte");
+        let palette = ThemePalette::parse_toml(CATPPUCCIN_LATTE).expect("catppuccin latte");
         assert!(palette.light_mode);
         assert_eq!(palette.resolve_hex(PAGE), 0xeff1f5);
         assert_eq!(palette.resolve_hex(TEXT), 0x4c4f69);
         assert_eq!(palette.resolve_hex(CARD), 0xffffff);
         assert_eq!(palette.resolve_hex(LINK), 0x1e66f5);
-        // Subtle translucent white overlays become dark overlays in light mode.
         assert_eq!(palette.resolve_hex(0xffffff), 0x000000);
-        // Modal scrims remain black.
         assert_eq!(palette.resolve_hex(0x000000), 0x000000);
-        // Outgoing bubble retains readable contrast against black ON_MINE text.
         assert!(relative_luminance(palette.resolve_hex(MINE)) >= 0.36);
     }
 
     #[test]
+    fn supports_legacy_short_keys_ansi_keys_theme_type_and_light_mode_file() {
+        let legacy_short = r##"
+theme_type = "light"
+bg = "#faf4ed"
+dark_bg = "#ede7e1"
+fg = "#575279"
+purple = "#907aa9"
+"##;
+        let p = ThemePalette::parse_toml(legacy_short).expect("legacy short keys");
+        assert!(p.light_mode);
+        assert_eq!(p.page, 0xfaf4ed);
+        assert_eq!(p.surface, 0xede7e1);
+        assert_eq!(p.text, 0x575279);
+
+        let ansi_only = r##"
+color0 = "#202020"
+color7 = "#e6e6e6"
+color1 = "#ff5555"
+color2 = "#50fa7b"
+color4 = "#8be9fd"
+"##;
+        let root =
+            std::env::temp_dir().join(format!("openpickle-light-marker-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        let dark_ansi = ThemePalette::parse_toml_in(ansi_only, Some(&root)).expect("ansi dark");
+        assert!(!dark_ansi.light_mode);
+        assert_eq!(dark_ansi.page, 0x202020);
+        assert_eq!(dark_ansi.link, 0x8be9fd);
+
+        // Dropping a `light.mode` marker beside `colors.toml` forces light mode even without `mode`.
+        fs::write(root.join("light.mode"), "").unwrap();
+        let light_marker =
+            ThemePalette::parse_toml_in(ansi_only, Some(&root)).expect("light.mode marker");
+        assert!(light_marker.light_mode);
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn applies_openpickle_toml_overrides_over_colors_toml() {
+        let mut p = ThemePalette::parse_toml(OMARCHY_CATPPUCCIN_LATTE).unwrap();
+        let override_toml = r##"
+page = "#fdf6e3"
+mine = "#b5e853"
+link = "#268bd2"
+"##;
+        assert!(p.apply_override_toml(override_toml));
+        assert_eq!(p.page, 0xfdf6e3);
+        assert_eq!(p.mine, 0xb5e853);
+        assert_eq!(p.link, 0x268bd2);
+        // Unspecified fields keep their `colors.toml` values.
+        assert_eq!(p.text, 0x4c4f69);
+    }
+
+    #[test]
+    fn default_light_palette_has_accessible_contrast() {
+        let p = ThemePalette::default_light();
+        assert!(p.light_mode);
+        assert_ne!(p.surface, p.page);
+        assert_ne!(p.card, p.page);
+        assert_ne!(p.chrome, p.page);
+        assert!(contrast_ratio(p.text, p.page) >= 12.0);
+        assert!(contrast_ratio(p.text_muted, p.page) >= 5.0);
+        assert!(contrast_ratio(p.text_faint, p.page) >= 4.0);
+        assert!(contrast_ratio(p.link, p.page) >= 4.5);
+        assert!(contrast_ratio(p.danger, p.page) >= 4.5);
+        assert!(relative_luminance(p.mine) >= 0.36);
+        assert_eq!(p.resolve_hex(0xffffff), 0x000000);
+        assert_eq!(p.resolve_hex(TASK_RUNNING_ACCENT), p.link);
+        assert_eq!(p.resolve_hex(TICKET_HALF_ACCENT), p.secondary_accent);
+    }
+
+    #[test]
+    fn real_omarchy_themes_preserve_contrast_and_surface_separation() {
+        for (name, toml, expect_light) in [
+            ("tokyo-night", TOKYO_NIGHT, false),
+            ("everforest", OMARCHY_EVERFOREST, false),
+            ("solitude", OMARCHY_SOLITUDE, false),
+            ("catppuccin-latte", OMARCHY_CATPPUCCIN_LATTE, true),
+            ("flexoki-light", OMARCHY_FLEXOKI_LIGHT, true),
+            ("white", OMARCHY_WHITE, true),
+        ] {
+            let p = ThemePalette::parse_toml(toml).expect(name);
+            assert_eq!(p.light_mode, expect_light, "{name} light_mode");
+            assert_ne!(p.surface, p.page, "{name} surface must differ from page");
+            assert_ne!(p.card, p.page, "{name} card must differ from page");
+            assert_ne!(p.surface, p.card, "{name} surface must differ from card");
+            assert_ne!(p.chrome, p.page, "{name} chrome must differ from page");
+            assert!(
+                contrast_ratio(p.text, p.page) >= 7.0,
+                "{name} text contrast too low: {}",
+                contrast_ratio(p.text, p.page)
+            );
+            assert!(
+                contrast_ratio(p.text_muted, p.page) >= 4.5,
+                "{name} text_muted/page contrast too low: {}",
+                contrast_ratio(p.text_muted, p.page)
+            );
+            assert!(
+                contrast_ratio(p.text_muted, p.surface) >= 4.5,
+                "{name} text_muted/surface contrast too low: {}",
+                contrast_ratio(p.text_muted, p.surface)
+            );
+            assert!(
+                contrast_ratio(p.text_faint, p.page) >= 3.2,
+                "{name} text_faint/page contrast too low: {}",
+                contrast_ratio(p.text_faint, p.page)
+            );
+            assert!(
+                contrast_ratio(p.link, p.page) >= 4.0,
+                "{name} link/page contrast too low: {}",
+                contrast_ratio(p.link, p.page)
+            );
+            assert!(
+                contrast_ratio(p.danger, p.page) >= 4.5,
+                "{name} danger/page contrast too low: {}",
+                contrast_ratio(p.danger, p.page)
+            );
+            assert!(
+                contrast_ratio(p.danger, p.card) >= 4.5,
+                "{name} danger/card contrast too low: {}",
+                contrast_ratio(p.danger, p.card)
+            );
+            assert!(
+                contrast_ratio(p.call_end, p.chrome) >= 4.5,
+                "{name} call_end/chrome contrast too low: {}",
+                contrast_ratio(p.call_end, p.chrome)
+            );
+            assert!(
+                relative_luminance(p.mine) >= 0.36,
+                "{name} mine luminance too low for black ON_MINE text"
+            );
+            assert_eq!(p.resolve_hex(TASK_RUNNING_ACCENT), p.link);
+        }
+
+        let latte = ThemePalette::parse_toml(OMARCHY_CATPPUCCIN_LATTE).unwrap();
+        assert!(relative_luminance(latte.card) > relative_luminance(latte.page));
+        assert!(relative_luminance(latte.chrome) > relative_luminance(latte.page));
+
+        let white = ThemePalette::parse_toml(OMARCHY_WHITE).unwrap();
+        assert_eq!(white.card, 0xf5f5f5);
+        assert_eq!(white.chrome, 0xf5f5f5);
+        assert_eq!(white.sheet, 0xffffff);
+    }
+
+    #[test]
+    fn detects_omarchy_mid_swap_staging_dir() {
+        let root = std::env::temp_dir().join(format!("openpickle-swap-{}", uuid::Uuid::new_v4()));
+        let state = root.join("state");
+        assert!(!is_omarchy_swapping_in(Some(&state), None));
+
+        let next_file = state.join("omarchy/current/next-theme/colors.toml");
+        fs::create_dir_all(next_file.parent().unwrap()).unwrap();
+        fs::write(&next_file, OMARCHY_CATPPUCCIN_LATTE).unwrap();
+        assert!(is_omarchy_swapping_in(Some(&state), None));
+
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
     fn rejects_incomplete_theme_files() {
-        assert!(OmarchyPalette::parse_toml("accent = \"#7aa2f7\"\n").is_none());
+        assert!(ThemePalette::parse_toml("accent = \"#7aa2f7\"\n").is_none());
     }
 
     #[test]

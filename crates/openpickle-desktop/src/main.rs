@@ -1,8 +1,5 @@
 #![cfg_attr(target_os = "windows", windows_subsystem = "windows")]
 
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-
 use futures::StreamExt;
 use gpui::{App, AppContext, Application, KeyBinding, Menu, MenuItem, actions};
 use openpickle_desktop::{app::Shell, assets::Assets, backend, kakao_callback, ui};
@@ -126,6 +123,7 @@ fn main() {
         .detach();
         let main_window = cx
             .open_window(ui::window_options(cx), |window, cx| {
+                openpickle_desktop::theme::attach_window_appearance(window);
                 cx.new(|cx| Shell::new(commands, updates, window, cx))
             })
             .expect("the main window");
@@ -157,19 +155,7 @@ fn main() {
                 }
             })
             .detach();
-            cx.spawn(async move |cx| {
-                loop {
-                    cx.background_executor().timer(Duration::from_secs(1)).await;
-                    let changed = cx
-                        .background_executor()
-                        .spawn(async { openpickle_desktop::theme::reload_omarchy() })
-                        .await;
-                    if changed {
-                        cx.update(|cx| cx.refresh_windows());
-                    }
-                }
-            })
-            .detach();
+            openpickle_desktop::theme::spawn_theme_watcher(cx);
         }
         cx.spawn(async move |cx| {
             while let Some(url) = callback_urls.next().await {
