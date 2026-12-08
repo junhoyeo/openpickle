@@ -1602,3 +1602,698 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
     let _ = srv.await;
     let _ = std::fs::remove_dir_all(store.root());
 }
+
+#[tokio::test]
+async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
+    let sse_payload = concat!(
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"agent_request\",\"id\":\"card-1\",\"seq\":11,\"at\":1.0,\"state\":\"pending\",\"request\":{\"kind\":\"card\",\"service\":\"payment\",\"question\":\"10,000원 결제할까요?\"}}\n\n",
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+    );
+
+    let server = MockPickleServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        ("GET", "/api/events") => MockReply::sse(sse_payload),
+        ("POST", "/api/rooms/room-char-1/messages") => {
+            MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
+        }
+        ("POST", "/api/chat/requests/card-1/answer") => MockReply::json(200, r#"{"status":"ok"}"#),
+        ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
+            MockReply::json(200, r#"{"items":[],"next_after":11,"has_more":false,"card_states":[]}"#)
+        }
+        ("POST", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
+        _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: Some("user-live-1".into()),
+            device_id: "DEV-1".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        server.url.clone(),
+    )));
+
+    let (mut writer, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_out).lines();
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+        .await
+        .unwrap();
+    let session_id = loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(1)) {
+            break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let delegated_text = "<t3_code_instructions>rules</t3_code_instructions>\n<user_request>\n[T3 Code: the agent in T3 thread \"thr-abc-123\" sent this message, not the user.]\n\nAct as the general sub-agent for this task.\n\n결제 진행해줘\n</user_request><runtime_info>info</runtime_info>";
+    let prompt = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": delegated_text }]
+        }
+    });
+    writer
+        .write_all(format!("{prompt}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut saw_delegated_card = false;
+    loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            let tc = &msg["params"]["toolCall"];
+            let title = tc["title"].as_str().unwrap_or("");
+            assert!(
+                title.contains("[Delegated from T3 thread thr-abc-123]"),
+                "card approval title must surface delegation origin: {title}"
+            );
+            assert_eq!(tc["rawInput"]["delegatedFrom"], "thr-abc-123");
+            saw_delegated_card = true;
+
+            let reply = json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": { "outcome": { "outcome": "selected", "optionId": "approve" } }
+            });
+            writer
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+            continue;
+        }
+        if msg.get("id") == Some(&json!(2)) {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+
+    assert!(saw_delegated_card);
+    let reqs = server.requests.lock().unwrap().clone();
+    let send_req = reqs
+        .iter()
+        .find(|(m, p, _)| m == "POST" && p == "/api/rooms/room-char-1/messages")
+        .expect("expected message send");
+    let send_body: Value = serde_json::from_str(&send_req.2).unwrap();
+    assert_eq!(send_body["text"], "결제 진행해줘");
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}
+
+#[tokio::test]
+async fn serializes_parallel_prompts_targeting_same_room_and_supports_queue_cancel() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use tokio::sync::Notify;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let first_turn_started = Arc::new(Notify::new());
+    let release_first_turn = Arc::new(Notify::new());
+    let send_count = Arc::new(AtomicUsize::new(0));
+    let sent_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let started_clone = first_turn_started.clone();
+    let release_clone = release_first_turn.clone();
+    let send_count_clone = send_count.clone();
+    let sent_texts_clone = sent_texts.clone();
+
+    tokio::spawn(async move {
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let started = started_clone.clone();
+            let release = release_clone.clone();
+            let send_count = send_count_clone.clone();
+            let sent_texts = sent_texts_clone.clone();
+            tokio::spawn(async move {
+                let mut buf = vec![0u8; 65536];
+                let Ok(n) = stream.read(&mut buf).await else {
+                    return;
+                };
+                if n == 0 {
+                    return;
+                }
+                let raw = String::from_utf8_lossy(&buf[..n]);
+                let first = raw.split("\r\n").next().unwrap_or("");
+                let mut parts = first.split_whitespace();
+                let method = parts.next().unwrap_or("GET").to_owned();
+                let path = parts.next().unwrap_or("/").to_owned();
+                let body = raw
+                    .split_once("\r\n\r\n")
+                    .map(|(_, b)| b.to_owned())
+                    .unwrap_or_default();
+
+                let reply = match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+                    ("POST", "/api/rooms/room-char-1/messages") => {
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        if let Some(t) = parsed.get("text").and_then(Value::as_str) {
+                            sent_texts.lock().unwrap().push(t.to_owned());
+                        }
+                        let idx = send_count.fetch_add(1, Ordering::SeqCst);
+                        if idx == 0 {
+                            started.notify_waiters();
+                        }
+                        MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
+                    }
+                    ("GET", "/api/events") => {
+                        let idx = send_count.load(Ordering::SeqCst);
+                        if idx == 0 {
+                            // Send SSE headers immediately so `client.events().await` returns and
+                            // `send_message()` proceeds, then hold the SSE body open until released.
+                            let head = "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\nconnection: close\r\n\r\n";
+                            let _ = stream.write_all(head.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            release.notified().await;
+                            let sse = concat!(
+                                "event: chat\n",
+                                "data: {\"v\":1,\"kind\":\"assistant\",\"role\":\"assistant\",\"id\":\"m-t1\",\"text\":\"<bubble>첫 번째 응답</bubble>\",\"at\":1.0,\"seq\":11,\"channel\":\"chat\",\"parts\":[0],\"prev_seq\":10}\n\n",
+                                "event: chat\n",
+                                "data: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+                            );
+                            let _ = stream.write_all(sse.as_bytes()).await;
+                            let _ = stream.flush().await;
+                            return;
+                        } else {
+                            MockReply::sse(concat!(
+                                "event: chat\n",
+                                "data: {\"v\":1,\"kind\":\"assistant\",\"role\":\"assistant\",\"id\":\"m-t2\",\"text\":\"<bubble>두 번째 응답</bubble>\",\"at\":2.0,\"seq\":12,\"channel\":\"chat\",\"parts\":[0],\"prev_seq\":11}\n\n",
+                                "event: chat\n",
+                                "data: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+                            ))
+                        }
+                    }
+                    ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
+                        MockReply::json(200, r#"{"items":[],"next_after":12,"has_more":false,"card_states":[]}"#)
+                    }
+                    ("POST", "/api/rooms/room-char-1/read") => {
+                        MockReply::json(200, r#"{"status":"ok"}"#)
+                    }
+                    _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+                };
+
+                let head = format!(
+                    "HTTP/1.1 {} OK\r\ncontent-type: {}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
+                    reply.status,
+                    reply.content_type,
+                    reply.body.len()
+                );
+                let _ = stream.write_all(head.as_bytes()).await;
+                let _ = stream.write_all(&reply.body).await;
+            });
+        }
+    });
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: Some("user-live-1".into()),
+            device_id: "DEV-1".into(),
+            base_url: Some(base_url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        base_url.clone(),
+    )));
+
+    let (mut writer, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_out).lines();
+
+    let mut session_ids = Vec::new();
+    for id in 1..=3 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "session/new",
+            "params": { "cwd": "/tmp" }
+        });
+        writer
+            .write_all(format!("{req}\n").as_bytes())
+            .await
+            .unwrap();
+        let sid = loop {
+            let msg: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(id)) {
+                break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+            }
+        };
+        session_ids.push(sid);
+    }
+
+    let p1 = json!({
+        "jsonrpc": "2.0",
+        "id": 10,
+        "method": "session/prompt",
+        "params": { "sessionId": session_ids[0], "prompt": [{ "type": "text", "text": "turn-1" }] }
+    });
+    writer
+        .write_all(format!("{p1}\n").as_bytes())
+        .await
+        .unwrap();
+    first_turn_started.notified().await;
+
+    let p2 = json!({
+        "jsonrpc": "2.0",
+        "id": 20,
+        "method": "session/prompt",
+        "params": { "sessionId": session_ids[1], "prompt": [{ "type": "text", "text": "turn-2" }] }
+    });
+    let p3 = json!({
+        "jsonrpc": "2.0",
+        "id": 30,
+        "method": "session/prompt",
+        "params": { "sessionId": session_ids[2], "prompt": [{ "type": "text", "text": "turn-3-cancel" }] }
+    });
+    writer
+        .write_all(format!("{p2}\n{p3}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut s2_queued_thought = false;
+    let mut s3_queued_thought = false;
+    while !s2_queued_thought || !s3_queued_thought {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"].as_str() == Some("agent_thought_chunk")
+        {
+            let sid = msg["params"]["sessionId"].as_str().unwrap_or("");
+            if sid == session_ids[1] {
+                s2_queued_thought = true;
+            } else if sid == session_ids[2] {
+                s3_queued_thought = true;
+            }
+        }
+    }
+
+    assert_eq!(sent_texts.lock().unwrap().as_slice(), &["turn-1"]);
+
+    let cancel_s3 = json!({
+        "jsonrpc": "2.0",
+        "id": 31,
+        "method": "session/cancel",
+        "params": { "sessionId": session_ids[2] }
+    });
+    writer
+        .write_all(format!("{cancel_s3}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut s3_cancelled = false;
+    while !s3_cancelled {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(30)) {
+            assert_eq!(msg["result"]["stopReason"], "cancelled");
+            s3_cancelled = true;
+        }
+    }
+
+    release_first_turn.notify_waiters();
+
+    let mut s1_text = String::new();
+    let mut s2_text = String::new();
+    let mut done_ids = std::collections::HashSet::new();
+    while done_ids.len() < 2 {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/update")
+            && msg["params"]["update"]["sessionUpdate"].as_str() == Some("agent_message_chunk")
+            && let Some(t) = msg["params"]["update"]["content"]["text"].as_str()
+        {
+            let sid = msg["params"]["sessionId"].as_str().unwrap_or("");
+            if sid == session_ids[0] {
+                s1_text.push_str(t);
+            } else if sid == session_ids[1] {
+                s2_text.push_str(t);
+            }
+        }
+        if let Some(id) = msg.get("id").and_then(Value::as_i64)
+            && (id == 10 || id == 20)
+        {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            done_ids.insert(id);
+        }
+    }
+
+    assert_eq!(s1_text, "첫 번째 응답");
+    assert_eq!(s2_text, "두 번째 응답");
+    assert_eq!(sent_texts.lock().unwrap().as_slice(), &["turn-1", "turn-2"]);
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}
+
+#[tokio::test]
+async fn close_session_and_logout_clean_up_session_state() {
+    let server = MockPickleServer::start(|method, path, _| match (method, path) {
+        ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: Some("user-live-1".into()),
+            device_id: "DEV-1".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        server.url.clone(),
+    )));
+
+    let (mut writer, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(
+        driver.clone(),
+        BufReader::new(server_in),
+        server_out,
+    ));
+    let mut reader = BufReader::new(client_out).lines();
+
+    let mut sids = Vec::new();
+    for id in 1..=2 {
+        writer
+            .write_all(
+                format!(
+                    "{{\"jsonrpc\":\"2.0\",\"id\":{id},\"method\":\"session/new\",\"params\":{{\"cwd\":\"/tmp\"}}}}\n"
+                )
+                .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let sid = loop {
+            let msg: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(id)) {
+                break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+            }
+        };
+        sids.push(sid);
+    }
+
+    assert_eq!(driver.session_state_counts().await, (2, 2));
+
+    let close_req = json!({
+        "jsonrpc": "2.0",
+        "id": 3,
+        "method": "session/close",
+        "params": { "sessionId": sids[0] }
+    });
+    writer
+        .write_all(format!("{close_req}\n").as_bytes())
+        .await
+        .unwrap();
+    loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(3)) {
+            break;
+        }
+    }
+    assert_eq!(driver.session_state_counts().await, (1, 1));
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":4,\"method\":\"logout\",\"params\":{}}\n")
+        .await
+        .unwrap();
+    loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(4)) {
+            break;
+        }
+    }
+    assert_eq!(driver.session_state_counts().await, (0, 0));
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}
+
+#[tokio::test]
+async fn sse_assistant_text_followed_by_delta_emits_attachments_without_double_rendering() {
+    let sse_payload = concat!(
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"assistant\",\"role\":\"assistant\",\"id\":\"m-att\",\"text\":\"<bubble>가격은 A &amp;amp; B</bubble>\",\"at\":1.0,\"seq\":11,\"channel\":\"chat\",\"parts\":[0],\"prev_seq\":10}\n\n",
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+    );
+
+    let delta_payload = json!({
+        "v": 1,
+        "items": [{
+            "id": "m-att",
+            "seq": 11,
+            "at": 1.0,
+            "role": "assistant",
+            "text": "<bubble>가격은 A &amp;amp; B</bubble>",
+            "inline_files": {
+                "attachments/receipt.pdf": "https://cdn.example.com/receipt.pdf"
+            },
+            "file_meta": {
+                "attachments/receipt.pdf": {
+                    "name": "receipt.pdf",
+                    "size": 12345
+                }
+            }
+        }],
+        "reactions": [],
+        "card_states": [],
+        "next_after": 11,
+        "has_more": false,
+        "head_seq": 11,
+        "log_epoch": "e1",
+        "projection_version": 1,
+        "read_seq": 11
+    })
+    .to_string();
+
+    let server = MockPickleServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        ("GET", "/api/events") => MockReply::sse(sse_payload),
+        ("POST", "/api/rooms/room-char-1/messages") => {
+            MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
+        }
+        ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
+            MockReply::json(200, delta_payload.clone())
+        }
+        ("POST", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
+        _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: Some("user-live-1".into()),
+            device_id: "DEV-1".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        server.url.clone(),
+    )));
+
+    let (mut writer, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_out).lines();
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+        .await
+        .unwrap();
+    let session_id = loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(1)) {
+            break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let prompt = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "영수증 보내줘" }]
+        }
+    });
+    writer
+        .write_all(format!("{prompt}\n").as_bytes())
+        .await
+        .unwrap();
+
+    let mut text_chunks = Vec::new();
+    let mut attachment_names = Vec::new();
+    loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/update") {
+            let upd = &msg["params"]["update"];
+            if upd["sessionUpdate"].as_str() == Some("agent_message_chunk") {
+                match upd["content"]["type"].as_str() {
+                    Some("text") => {
+                        if let Some(t) = upd["content"]["text"].as_str() {
+                            text_chunks.push(t.to_owned());
+                        }
+                    }
+                    Some("resource_link") => {
+                        if let Some(name) = upd["content"]["name"].as_str() {
+                            attachment_names.push(name.to_owned());
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if msg.get("id") == Some(&json!(2)) {
+            assert_eq!(msg["result"]["stopReason"], "end_turn");
+            break;
+        }
+    }
+
+    assert_eq!(text_chunks, vec!["가격은 A &amp; B"]);
+    assert_eq!(attachment_names, vec!["receipt.pdf"]);
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}
+
+#[tokio::test]
+async fn session_cancel_unblocks_pending_request_permission_without_deadlock() {
+    let sse_payload = concat!(
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"agent_request\",\"id\":\"req-block\",\"seq\":11,\"at\":1.0,\"state\":\"pending\",\"request\":{\"kind\":\"choice\",\"question\":\"선택해 주세요\",\"options\":[{\"id\":\"a\",\"label\":\"A\"},{\"id\":\"b\",\"label\":\"B\"}]}}\n\n",
+        "event: chat\n",
+        "data: {\"v\":1,\"kind\":\"responder\",\"state\":\"chat_turn_finished\"}\n\n",
+    );
+
+    let server = MockPickleServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        ("GET", "/api/events") => MockReply::sse(sse_payload),
+        ("POST", "/api/rooms/room-char-1/messages") => {
+            MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
+        }
+        _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+    })
+    .await;
+
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: Some("user-live-1".into()),
+            device_id: "DEV-1".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+
+    let driver = Arc::new(PickleAcpDriver::new(test_config(
+        store.clone(),
+        server.url.clone(),
+    )));
+
+    let (mut writer, server_in) = tokio::io::duplex(65536);
+    let (server_out, client_out) = tokio::io::duplex(65536);
+    let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+    let mut reader = BufReader::new(client_out).lines();
+
+    writer
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
+        .await
+        .unwrap();
+    let session_id = loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("id") == Some(&json!(1)) {
+            break msg["result"]["sessionId"].as_str().unwrap().to_owned();
+        }
+    };
+
+    let prompt = json!({
+        "jsonrpc": "2.0",
+        "id": 2,
+        "method": "session/prompt",
+        "params": {
+            "sessionId": session_id,
+            "prompt": [{ "type": "text", "text": "골라줘" }]
+        }
+    });
+    writer
+        .write_all(format!("{prompt}\n").as_bytes())
+        .await
+        .unwrap();
+
+    loop {
+        let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+        if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            let cancel = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "session/cancel",
+                "params": { "sessionId": session_id }
+            });
+            writer
+                .write_all(format!("{cancel}\n").as_bytes())
+                .await
+                .unwrap();
+            break;
+        }
+    }
+
+    let prompt_result = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let msg: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            if msg.get("id") == Some(&json!(2)) {
+                return msg;
+            }
+        }
+    })
+    .await
+    .expect("session/prompt must not deadlock after session/cancel during request_permission");
+
+    assert_eq!(prompt_result["result"]["stopReason"], "cancelled");
+
+    drop(writer);
+    let _ = srv.await;
+    let _ = std::fs::remove_dir_all(store.root());
+}

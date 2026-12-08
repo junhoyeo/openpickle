@@ -15,7 +15,7 @@ use openpickle_api::{
     resolve_backend_endpoints,
 };
 use serde_json::{Value, json};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, OwnedMutexGuard, watch};
 
 use crate::acp::{
     AcpAgent, AcpError, AvailableCommand, AvailableCommandInput, BoxFuture, ImplementationInfo,
@@ -23,7 +23,7 @@ use crate::acp::{
     SessionConfigSelectOption, SessionHandle, SessionInfo, SessionSetup, StopReason,
 };
 use crate::converter;
-use crate::format::{clean_pickle_text, unwrap_t3_prompt_envelope};
+use crate::format::{clean_pickle_text, parse_t3_prompt};
 use crate::store::SessionStore;
 
 const DEAD_CARD_STATES: &[&str] = &[
@@ -97,9 +97,18 @@ struct ActiveHandoff {
     finished: bool,
 }
 
+struct TurnTracker {
+    emitted_by_msg: HashMap<String, String>,
+    emitted_attachments: HashSet<String>,
+    handled_requests: HashSet<String>,
+    seen_subagents: HashSet<String>,
+    delegated_from: Option<String>,
+}
+
 pub struct PickleAcpDriver {
     config: DriverConfig,
     state: Arc<Mutex<DriverState>>,
+    room_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
 }
 
 impl PickleAcpDriver {
@@ -112,6 +121,53 @@ impl PickleAcpDriver {
                 session_rooms: HashMap::new(),
                 session_last_seq: HashMap::new(),
             })),
+            room_locks: Mutex::new(HashMap::new()),
+        }
+    }
+
+    #[doc(hidden)]
+    pub async fn session_state_counts(&self) -> (usize, usize) {
+        let st = self.state.lock().await;
+        (st.session_rooms.len(), st.session_last_seq.len())
+    }
+
+    async fn room_lock(&self, room_id: &str) -> Arc<Mutex<()>> {
+        let mut locks = self.room_locks.lock().await;
+        locks
+            .entry(room_id.to_owned())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone()
+    }
+
+    async fn acquire_room_lock(
+        &self,
+        room_id: &str,
+        ctx: &mut PromptContext,
+    ) -> Option<OwnedMutexGuard<()>> {
+        if *ctx.cancel.borrow() {
+            return None;
+        }
+        let room_mutex = self.room_lock(room_id).await;
+        if let Ok(guard) = room_mutex.clone().try_lock_owned() {
+            return Some(guard);
+        }
+        ctx.handle.send_thought(
+            "Another prompt is active in this Pickle room; queued and waiting for turn...\n",
+        );
+        let lock_fut = room_mutex.lock_owned();
+        tokio::pin!(lock_fut);
+        loop {
+            tokio::select! {
+                biased;
+                changed = ctx.cancel.changed() => {
+                    if changed.is_err() || *ctx.cancel.borrow() {
+                        return None;
+                    }
+                }
+                guard = &mut lock_fut => {
+                    return Some(guard);
+                }
+            }
         }
     }
 
@@ -519,6 +575,7 @@ impl PickleAcpDriver {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn handle_agent_request(
         &self,
         client: &PickleClient,
@@ -526,6 +583,8 @@ impl PickleAcpDriver {
         request_id: &str,
         req: &AgentRequest,
         handle: &SessionHandle,
+        cancel: &mut watch::Receiver<bool>,
+        delegated_from: Option<&str>,
     ) {
         let question = clean_pickle_text(req.question.as_deref().unwrap_or(""));
         let service = req.service.as_deref().or(req.site.as_deref()).unwrap_or("");
@@ -576,6 +635,7 @@ impl PickleAcpDriver {
                         &title,
                         Some(json!({ "kind": "choice", "requestId": request_id })),
                         perm_options,
+                        cancel,
                     )
                     .await;
                 if let PermissionOutcome::Selected { option_id } = outcome {
@@ -600,20 +660,28 @@ impl PickleAcpDriver {
             "card" => {
                 // High-risk confirmation (payment, outbound message, phone call, account change).
                 // Never auto-approve: always request explicit human permission in T3 Code.
-                let title = if question.is_empty() {
+                let base_title = if question.is_empty() {
                     "Pickle requests confirmation before acting".to_owned()
                 } else {
                     question.clone()
                 };
+                let title = match delegated_from {
+                    Some(source) => format!("[Delegated from T3 thread {source}] {base_title}"),
+                    None => base_title,
+                };
+                let mut raw_input = json!({
+                    "kind": "card",
+                    "service": service,
+                    "requestId": request_id,
+                });
+                if let Some(source) = delegated_from {
+                    raw_input["delegatedFrom"] = json!(source);
+                }
                 let outcome = handle
                     .request_permission(
                         &format!("pickle-card-{request_id}"),
                         &title,
-                        Some(json!({
-                            "kind": "card",
-                            "service": service,
-                            "requestId": request_id,
-                        })),
+                        Some(raw_input),
                         vec![
                             PermissionOption {
                                 option_id: "approve".into(),
@@ -626,6 +694,7 @@ impl PickleAcpDriver {
                                 kind: "reject_once".into(),
                             },
                         ],
+                        cancel,
                     )
                     .await;
                 let action = match outcome {
@@ -637,6 +706,7 @@ impl PickleAcpDriver {
                     .answer_chat_request(request_id, &answer)
                     .await
                     .is_err()
+                    && !*cancel.borrow()
                 {
                     let fallback = if action == "approve" {
                         "승인"
@@ -868,6 +938,8 @@ impl AcpAgent for PickleAcpDriver {
             let mut st = self.state.lock().await;
             st.client = None;
             st.rooms.clear();
+            st.session_rooms.clear();
+            st.session_last_seq.clear();
             Ok(())
         })
     }
@@ -1012,6 +1084,14 @@ impl AcpAgent for PickleAcpDriver {
         })
     }
 
+    fn close_session(&self, session_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async move {
+            let mut st = self.state.lock().await;
+            st.session_rooms.remove(&session_id);
+            st.session_last_seq.retain(|(sid, _), _| sid != &session_id);
+        })
+    }
+
     fn prompt(&self, mut ctx: PromptContext) -> BoxFuture<'_, Result<StopReason, AcpError>> {
         Box::pin(async move {
             let (client, rooms) = self.ensure_synced().await?;
@@ -1022,7 +1102,8 @@ impl AcpAgent for PickleAcpDriver {
                 return Ok(StopReason::EndTurn);
             }
 
-            let user_text = unwrap_t3_prompt_envelope(&ctx.text);
+            let parsed_prompt = parse_t3_prompt(&ctx.text);
+            let user_text = parsed_prompt.text;
             if self
                 .handle_slash_command(&client, &room_id, &user_text, &ctx)
                 .await?
@@ -1043,21 +1124,37 @@ impl AcpAgent for PickleAcpDriver {
                 );
                 return Ok(StopReason::EndTurn);
             }
-            let current_room_seq = room_meta.map(|r| r.last_seq).unwrap_or(0);
             let is_primary_character_room = room_meta.is_none_or(|r| r.kind == "character");
 
-            let prev_session_seq = self
-                .state
-                .lock()
-                .await
-                .session_last_seq
-                .get(&(session_id.clone(), room_id.clone()))
-                .copied();
+            // Serialize turns targeting the same Pickle room so parallel subagents never
+            // cross-contaminate SSE frames, activities, or responder_finished signals.
+            let Some(_room_guard) = self.acquire_room_lock(&room_id, &mut ctx).await else {
+                return Ok(StopReason::Cancelled);
+            };
 
-            let mut emitted_by_msg: HashMap<String, String> = HashMap::new();
-            let mut emitted_attachments: HashSet<String> = HashSet::new();
-            let mut handled_requests: HashSet<String> = HashSet::new();
-            let mut seen_subagents: HashSet<String> = HashSet::new();
+            let (current_room_seq, prev_session_seq) = {
+                let st = self.state.lock().await;
+                let latest_room_seq = st
+                    .rooms
+                    .iter()
+                    .find(|r| r.room_id == room_id)
+                    .map(|r| r.last_seq)
+                    .unwrap_or(0)
+                    .max(room_meta.map(|r| r.last_seq).unwrap_or(0));
+                let prev_seq = st
+                    .session_last_seq
+                    .get(&(session_id.clone(), room_id.clone()))
+                    .copied();
+                (latest_room_seq, prev_seq)
+            };
+
+            let mut tracker = TurnTracker {
+                emitted_by_msg: HashMap::new(),
+                emitted_attachments: HashSet::new(),
+                handled_requests: HashSet::new(),
+                seen_subagents: HashSet::new(),
+                delegated_from: parsed_prompt.delegated_from,
+            };
             let mut last_seq = prev_session_seq.unwrap_or(current_room_seq);
 
             // Catch up any messages that arrived while idle (post-call transcripts, delayed
@@ -1071,10 +1168,8 @@ impl AcpAgent for PickleAcpDriver {
                         &room_id,
                         prev_seq,
                         &ctx.handle,
-                        &mut emitted_by_msg,
-                        &mut emitted_attachments,
-                        &mut handled_requests,
-                        &mut seen_subagents,
+                        &mut ctx.cancel,
+                        &mut tracker,
                         true,
                     )
                     .await;
@@ -1225,10 +1320,8 @@ impl AcpAgent for PickleAcpDriver {
                                             &room_id,
                                             delta_cursor,
                                             &ctx.handle,
-                                            &mut emitted_by_msg,
-                                            &mut emitted_attachments,
-                                            &mut handled_requests,
-                                            &mut seen_subagents,
+                                            &mut ctx.cancel,
+                                            &mut tracker,
                                             false,
                                         )
                                         .await;
@@ -1264,10 +1357,8 @@ impl AcpAgent for PickleAcpDriver {
                                         &room_id,
                                         delta_cursor,
                                         &ctx.handle,
-                                        &mut emitted_by_msg,
-                                        &mut emitted_attachments,
-                                        &mut handled_requests,
-                                        &mut seen_subagents,
+                                        &mut ctx.cancel,
+                                        &mut tracker,
                                         false,
                                     )
                                     .await;
@@ -1322,10 +1413,8 @@ impl AcpAgent for PickleAcpDriver {
                                             &room_id,
                                             delta_cursor,
                                             &ctx.handle,
-                                            &mut emitted_by_msg,
-                                            &mut emitted_attachments,
-                                            &mut handled_requests,
-                                            &mut seen_subagents,
+                                            &mut ctx.cancel,
+                                            &mut tracker,
                                             false,
                                         )
                                         .await;
@@ -1397,7 +1486,7 @@ impl AcpAgent for PickleAcpDriver {
                                     last_thought_label = None;
                                     emit_delta_rendered(
                                         &ctx.handle,
-                                        &mut emitted_by_msg,
+                                        &mut tracker.emitted_by_msg,
                                         &mut received_any_assistant,
                                         &id,
                                         converter::render_pickle_message_streaming(&text),
@@ -1422,7 +1511,7 @@ impl AcpAgent for PickleAcpDriver {
                                     }
                                     emit_delta_rendered(
                                         &ctx.handle,
-                                        &mut emitted_by_msg,
+                                        &mut tracker.emitted_by_msg,
                                         &mut received_any_assistant,
                                         &id,
                                         converter::render_pickle_message(&text, None),
@@ -1461,7 +1550,7 @@ impl AcpAgent for PickleAcpDriver {
                                     subagent_max_seq = subagent_max_seq.max(seq);
                                     post_handoff_assistant_received = false;
                                     let tc_id = format!("pickle-sub-{id}");
-                                    seen_subagents.insert(id.clone());
+                                    tracker.seen_subagents.insert(id.clone());
                                     ctx.handle.send_tool_call(
                                         &tc_id,
                                         &title,
@@ -1504,7 +1593,7 @@ impl AcpAgent for PickleAcpDriver {
                                     });
                                     if !dead
                                         && let Some(req) = request
-                                        && handled_requests.insert(id.clone())
+                                        && tracker.handled_requests.insert(id.clone())
                                     {
                                         self.handle_agent_request(
                                             &client,
@@ -1512,8 +1601,13 @@ impl AcpAgent for PickleAcpDriver {
                                             &id,
                                             &req,
                                             &ctx.handle,
+                                            &mut ctx.cancel,
+                                            tracker.delegated_from.as_deref(),
                                         )
                                         .await;
+                                        if *ctx.cancel.borrow() {
+                                            break;
+                                        }
                                         received_any_assistant = true;
                                         if !pending_handoffs.values().any(|h| !h.finished) {
                                             quiet_deadline =
@@ -1545,10 +1639,8 @@ impl AcpAgent for PickleAcpDriver {
                                                     &room_id,
                                                     delta_cursor,
                                                     &ctx.handle,
-                                                    &mut emitted_by_msg,
-                                                    &mut emitted_attachments,
-                                                    &mut handled_requests,
-                                                    &mut seen_subagents,
+                                                    &mut ctx.cancel,
+                                                    &mut tracker,
                                                     false,
                                                 )
                                                 .await;
@@ -1587,10 +1679,8 @@ impl AcpAgent for PickleAcpDriver {
                                                 &room_id,
                                                 delta_cursor,
                                                 &ctx.handle,
-                                                &mut emitted_by_msg,
-                                                &mut emitted_attachments,
-                                                &mut handled_requests,
-                                                &mut seen_subagents,
+                                                &mut ctx.cancel,
+                                                &mut tracker,
                                                 false,
                                             )
                                             .await;
@@ -1620,10 +1710,8 @@ impl AcpAgent for PickleAcpDriver {
                                             &room_id,
                                             delta_cursor,
                                             &ctx.handle,
-                                            &mut emitted_by_msg,
-                                            &mut emitted_attachments,
-                                            &mut handled_requests,
-                                            &mut seen_subagents,
+                                            &mut ctx.cancel,
+                                            &mut tracker,
                                             false,
                                         )
                                         .await;
@@ -1673,10 +1761,8 @@ impl AcpAgent for PickleAcpDriver {
                             &room_id,
                             delta_cursor,
                             &ctx.handle,
-                            &mut emitted_by_msg,
-                            &mut emitted_attachments,
-                            &mut handled_requests,
-                            &mut seen_subagents,
+                            &mut ctx.cancel,
+                            &mut tracker,
                             false,
                         )
                         .await;
@@ -1695,10 +1781,7 @@ impl AcpAgent for PickleAcpDriver {
                             &room_id,
                             delta_cursor,
                             &mut ctx,
-                            &mut emitted_by_msg,
-                            &mut emitted_attachments,
-                            &mut handled_requests,
-                            &mut seen_subagents,
+                            &mut tracker,
                             &mut received_any_assistant,
                             base_deadline.min(Instant::now() + Duration::from_secs(45)),
                         )
@@ -1711,10 +1794,7 @@ impl AcpAgent for PickleAcpDriver {
                         &room_id,
                         last_seq,
                         &mut ctx,
-                        &mut emitted_by_msg,
-                        &mut emitted_attachments,
-                        &mut handled_requests,
-                        &mut seen_subagents,
+                        &mut tracker,
                         &mut received_any_assistant,
                         base_deadline.min(Instant::now() + Duration::from_secs(45)),
                     )
@@ -1729,6 +1809,11 @@ impl AcpAgent for PickleAcpDriver {
                     .or_insert(last_seq);
                 if last_seq > *entry {
                     *entry = last_seq;
+                }
+                if let Some(room) = st.rooms.iter_mut().find(|r| r.room_id == room_id)
+                    && last_seq > room.last_seq
+                {
+                    room.last_seq = last_seq;
                 }
             }
             if last_seq > turn_start_seq {
@@ -1912,10 +1997,8 @@ impl PickleAcpDriver {
         room_id: &str,
         mut cursor: i64,
         handle: &SessionHandle,
-        emitted_by_msg: &mut HashMap<String, String>,
-        emitted_attachments: &mut HashSet<String>,
-        handled_requests: &mut HashSet<String>,
-        seen_subagents: &mut HashSet<String>,
+        cancel: &mut watch::Receiver<bool>,
+        tracker: &mut TurnTracker,
         emit_subagents_completed: bool,
     ) -> (i64, bool) {
         let mut emitted_any_assistant = false;
@@ -1928,7 +2011,7 @@ impl PickleAcpDriver {
                     cursor = item.seq;
                 }
                 if item.role == "assistant" {
-                    let already_seen = emitted_by_msg.contains_key(&item.id);
+                    let already_seen = tracker.emitted_by_msg.contains_key(&item.id);
                     if let Some(raw) = item.text.as_deref() {
                         let rendered =
                             converter::render_pickle_message(raw, item.app_references.as_ref());
@@ -1949,21 +2032,22 @@ impl PickleAcpDriver {
                         };
                         emit_delta_rendered(
                             handle,
-                            emitted_by_msg,
+                            &mut tracker.emitted_by_msg,
                             &mut emitted_any_assistant,
                             &item.id,
                             formatted,
                             !already_seen,
                         );
                     }
-                    if emitted_attachments.insert(item.id.clone())
+                    if !tracker.emitted_attachments.contains(&item.id)
                         && converter::emit_history_attachments(item, handle, Some(&item.id)) > 0
                     {
+                        tracker.emitted_attachments.insert(item.id.clone());
                         emitted_any_assistant = true;
                     }
                 } else if item.role == "subagent"
                     && emit_subagents_completed
-                    && seen_subagents.insert(item.id.clone())
+                    && tracker.seen_subagents.insert(item.id.clone())
                 {
                     let title = item.title.as_deref().unwrap_or("Pickle Task");
                     let tc_id = format!("pickle-sub-{}", item.id);
@@ -1976,11 +2060,22 @@ impl PickleAcpDriver {
                 } else if item.role == "agent_request"
                     && !is_card_dead(item, &delta.card_states)
                     && let Some(req) = &item.request
-                    && handled_requests.insert(item.id.clone())
+                    && tracker.handled_requests.insert(item.id.clone())
                 {
-                    self.handle_agent_request(client, room_id, &item.id, req, handle)
-                        .await;
+                    self.handle_agent_request(
+                        client,
+                        room_id,
+                        &item.id,
+                        req,
+                        handle,
+                        cancel,
+                        tracker.delegated_from.as_deref(),
+                    )
+                    .await;
                     emitted_any_assistant = true;
+                    if *cancel.borrow() {
+                        return (cursor, emitted_any_assistant);
+                    }
                 }
             }
             if delta.next_after > cursor {
@@ -2000,10 +2095,7 @@ impl PickleAcpDriver {
         room_id: &str,
         mut cursor: i64,
         ctx: &mut PromptContext,
-        emitted_by_msg: &mut HashMap<String, String>,
-        emitted_attachments: &mut HashSet<String>,
-        handled_requests: &mut HashSet<String>,
-        seen_subagents: &mut HashSet<String>,
+        tracker: &mut TurnTracker,
         received_any_assistant: &mut bool,
         deadline: Instant,
     ) -> i64 {
@@ -2014,10 +2106,8 @@ impl PickleAcpDriver {
                     room_id,
                     cursor,
                     &ctx.handle,
-                    emitted_by_msg,
-                    emitted_attachments,
-                    handled_requests,
-                    seen_subagents,
+                    &mut ctx.cancel,
+                    tracker,
                     false,
                 )
                 .await;

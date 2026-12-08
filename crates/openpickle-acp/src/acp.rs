@@ -223,6 +223,29 @@ pub struct SessionHandle {
     next_call_id: Arc<AtomicU64>,
 }
 
+struct PendingCallGuard {
+    pending: PendingClientCalls,
+    id: String,
+    armed: bool,
+}
+
+impl Drop for PendingCallGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let pending = self.pending.clone();
+        let id = std::mem::take(&mut self.id);
+        if let Ok(mut map) = pending.try_lock() {
+            map.remove(&id);
+        } else if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            handle.spawn(async move {
+                pending.lock().await.remove(&id);
+            });
+        }
+    }
+}
+
 impl SessionHandle {
     pub fn session_id(&self) -> &str {
         &self.session_id
@@ -444,7 +467,12 @@ impl SessionHandle {
         title: &str,
         raw_input: Option<Value>,
         options: Vec<PermissionOption>,
+        cancel: &mut watch::Receiver<bool>,
     ) -> PermissionOutcome {
+        if *cancel.borrow() {
+            return PermissionOutcome::Cancelled;
+        }
+
         let seq = self.next_call_id.fetch_add(1, Ordering::Relaxed);
         let id = format!("srv_{seq}_{}", &uuid::Uuid::new_v4().to_string()[..8]);
         let (tx, rx) = oneshot::channel();
@@ -452,6 +480,12 @@ impl SessionHandle {
             .lock()
             .await
             .insert(id.clone(), tx);
+
+        let mut guard = PendingCallGuard {
+            pending: self.pending_client_calls.clone(),
+            id: id.clone(),
+            armed: true,
+        };
 
         let mut tool_call = json!({
             "toolCallId": tool_call_id,
@@ -474,7 +508,25 @@ impl SessionHandle {
             }
         }));
 
-        match rx.await {
+        tokio::pin!(rx);
+        let response = loop {
+            tokio::select! {
+                biased;
+                changed = cancel.changed() => {
+                    if changed.is_err() || *cancel.borrow() {
+                        self.pending_client_calls.lock().await.remove(&id);
+                        guard.armed = false;
+                        return PermissionOutcome::Cancelled;
+                    }
+                }
+                res = &mut rx => {
+                    guard.armed = false;
+                    break res;
+                }
+            }
+        };
+
+        match response {
             Ok(Ok(val)) => {
                 let outcome = val.get("outcome").and_then(Value::as_object);
                 if let Some(obj) = outcome
@@ -523,6 +575,9 @@ pub trait AcpAgent: Send + Sync + 'static {
         config_id: String,
         value: String,
     ) -> BoxFuture<'_, Result<Vec<SessionConfigOption>, AcpError>>;
+    fn close_session(&self, _session_id: String) -> BoxFuture<'_, ()> {
+        Box::pin(async {})
+    }
     fn prompt(&self, ctx: PromptContext) -> BoxFuture<'_, Result<StopReason, AcpError>>;
 }
 
@@ -723,6 +778,7 @@ async fn dispatch<A: AcpAgent>(
         }
         "logout" | "auth/logout" => {
             agent.logout().await?;
+            session_cwds.lock().await.clear();
             Ok((json!({}), Vec::new()))
         }
         "session/new" => {
@@ -797,6 +853,7 @@ async fn dispatch<A: AcpAgent>(
                     let _ = tx.send(true);
                 }
                 session_cwds.lock().await.remove(sid);
+                agent.close_session(sid.to_owned()).await;
             }
             Ok((json!({}), Vec::new()))
         }
