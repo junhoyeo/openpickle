@@ -42,6 +42,26 @@ fn main() {
             }
         }
     }
+    #[cfg(target_os = "linux")]
+    if first_arg == Some("--reload-theme") {
+        // Silent no-op when OpenPickle is not currently running (safe for Omarchy theme-set hooks).
+        let _ = openpickle_desktop::kakao_linux::notify_theme_reload();
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    if let Some(arg) = first_arg
+        && openpickle_desktop::kakao_linux::is_kakao_callback(arg)
+    {
+        if let Err(error) = openpickle_desktop::kakao_linux::forward_callback(arg) {
+            eprintln!("Could not forward Kakao callback to running OpenPickle: {error}");
+            std::process::exit(1);
+        }
+        return;
+    }
+
+    // Load active Omarchy theme (or OPENPICKLE_OMARCHY_THEME override) before the first frame.
+    let _ = openpickle_desktop::theme::reload_omarchy();
+
     // Started before GPUI so the cached conversation loads while the window is being created.
     let backend::Backend {
         commands,
@@ -64,6 +84,11 @@ fn main() {
     if let Err(error) = kakao_callback::listen(callbacks.clone()) {
         eprintln!("OpenPickle cannot receive Kakao callbacks: {error}");
     }
+    #[cfg(target_os = "linux")]
+    let (linux_ipc_tx, mut linux_ipc_rx) = futures::channel::mpsc::unbounded();
+    #[cfg(target_os = "linux")]
+    let mut linux_kakao_listener =
+        openpickle_desktop::kakao_linux::start_listener(linux_ipc_tx).ok();
     let app = Application::new().with_assets(Assets);
     app.on_open_urls(move |urls| {
         for url in urls {
@@ -80,6 +105,8 @@ fn main() {
         cx.on_app_quit(move |_| {
             #[cfg(target_os = "macos")]
             openpickle_desktop::asweb::cancel();
+            #[cfg(target_os = "linux")]
+            let _ = linux_kakao_listener.take();
             stop.stop();
             async {}
         })
@@ -96,9 +123,40 @@ fn main() {
         .detach();
         let main_window = cx
             .open_window(ui::window_options(cx), |window, cx| {
+                openpickle_desktop::theme::attach_window_appearance(window);
                 cx.new(|cx| Shell::new(commands, updates, window, cx))
             })
             .expect("the main window");
+        #[cfg(target_os = "linux")]
+        {
+            let ipc_commands = callback_commands.clone();
+            cx.spawn(async move |cx| {
+                while let Some(event) = linux_ipc_rx.next().await {
+                    match event {
+                        openpickle_desktop::kakao_linux::IpcEvent::KakaoCallback(url) => {
+                            cx.update(|cx| {
+                                cx.activate(true);
+                                main_window
+                                    .update(cx, |_, window, _| window.activate_window())
+                                    .ok();
+                            });
+                            ipc_commands
+                                .send(openpickle_desktop::protocol::Command::CompleteKakao {
+                                    redirect_or_code: url,
+                                })
+                                .ok();
+                        }
+                        openpickle_desktop::kakao_linux::IpcEvent::ReloadTheme => {
+                            if openpickle_desktop::theme::reload_omarchy() {
+                                cx.update(|cx| cx.refresh_windows());
+                            }
+                        }
+                    }
+                }
+            })
+            .detach();
+            openpickle_desktop::theme::spawn_theme_watcher(cx);
+        }
         cx.spawn(async move |cx| {
             while let Some(url) = callback_urls.next().await {
                 // Return from the browser before exchanging the code, including on failure.
