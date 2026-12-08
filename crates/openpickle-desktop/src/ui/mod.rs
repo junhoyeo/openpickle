@@ -46,6 +46,8 @@ pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("secondary-c", input::Copy, Some("Chat")),
         KeyBinding::new("secondary-a", input::SelectAll, Some("Chat")),
+        KeyBinding::new("secondary-v", input::Paste, Some("Chat")),
+        KeyBinding::new("shift-insert", input::Paste, Some("Chat")),
         KeyBinding::new("secondary-c", input::Copy, Some("Phone")),
         KeyBinding::new("secondary-f", Find, None),
         KeyBinding::new("escape", Cancel, None),
