@@ -26,6 +26,8 @@ pub enum LoginEvent {
     },
     /// Sign in with an independent Pickle `login_session_token` (`ls_...`).
     SignInToken(String),
+    /// Sign in with a Pickle passkey through the Windows WebAuthn dialog.
+    SignInPasskey,
 }
 
 enum Step {
@@ -223,6 +225,16 @@ impl LoginView {
         self.step = Step::Token;
         self.error = None;
         window.focus(&self.session_token.focus_handle(cx), cx);
+        cx.notify();
+    }
+
+    fn start_passkey(&mut self, cx: &mut Context<Self>) {
+        if self.busy || !matches!(self.step, Step::Phone { .. }) {
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        cx.emit(LoginEvent::SignInPasskey);
         cx.notify();
     }
 
@@ -533,7 +545,30 @@ impl Render for LoginView {
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.start_token(window, cx);
                                 })),
-                        ),
+                        )
+                        // Windows Hello can reach the phone's passkey over a QR code.
+                        .when(cfg!(windows), |row| {
+                            row.child(
+                                div()
+                                    .id("passkey")
+                                    .debug_selector(|| "passkey".into())
+                                    .flex_1()
+                                    .h(px(44.))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_full()
+                                    .bg(theme::color(theme::CHROME))
+                                    .border_1()
+                                    .border_color(theme::color(theme::HAIRLINE))
+                                    .text_size(theme::SMALL)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .when(self.busy, |button| button.opacity(0.5))
+                                    .when(!self.busy, |button| button.cursor_pointer())
+                                    .child("Passkey")
+                                    .on_click(cx.listener(|this, _, _, cx| this.start_passkey(cx))),
+                            )
+                        }),
                 );
         }
         if let Some(error) = &self.error {
@@ -631,6 +666,7 @@ mod tests {
                         nonce.as_deref().unwrap_or("")
                     ),
                     LoginEvent::SignInToken(tok) => format!("token:{tok}"),
+                    LoginEvent::SignInPasskey => "passkey".to_owned(),
                 });
             })
             .detach();

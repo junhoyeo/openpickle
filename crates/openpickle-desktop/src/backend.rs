@@ -451,6 +451,14 @@ async fn sign_in(
                     }
                 }
             }
+            Command::SignInPasskey => {
+                pending_id = None;
+                kakao_verifier = None;
+                match passkey_sign_in(store).await {
+                    Ok(signed_in) => return Ok(signed_in),
+                    Err(reason) => reason,
+                }
+            }
             Command::Quit => break,
             Command::Send { .. }
             | Command::Search { .. }
@@ -477,6 +485,51 @@ async fn sign_in(
         updates.unbounded_send(Update::SignInFailed(failure)).ok();
     }
     Err(Ended::Closed)
+}
+
+/// Fetches Pickle's passkey options, has Windows sign them (the phone signs over a QR code), and
+/// trades the assertion for a login session.
+async fn passkey_sign_in(store: &Store) -> Result<(Session, String), String> {
+    let device_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let client = PickleClient::new(ClientOptions {
+        device_id: Some(device_id.clone()),
+        ..Default::default()
+    })
+    .map_err(|err| format!("Could not set up connection to Pickle: {err}"))?;
+    let challenge = client
+        .start_passkey_auth()
+        .await
+        .map_err(|err| explain(&err))?;
+    let (rp_id, origin, options) = (
+        challenge.domain.clone(),
+        challenge.origin.clone(),
+        challenge.request_options_json.clone(),
+    );
+    let credential = tokio::task::spawn_blocking(move || {
+        crate::passkey::get_assertion(&rp_id, &origin, &options)
+    })
+    .await
+    .map_err(|_| "Passkey sign-in stopped unexpectedly.".to_owned())??;
+    match client
+        .login_with_passkey(&credential, challenge.challenge_id.as_deref())
+        .await
+    {
+        Ok(SocialLoginOutcome::Issued(issued)) => {
+            let session = Session {
+                login_session_token: issued.login_session_token,
+                device_id,
+            };
+            store
+                .start_session(&session)
+                .map_err(|error| format!("Could not finish signing in on this computer: {error}"))?;
+            Ok((session, issued.login_session_jwt))
+        }
+        Ok(SocialLoginOutcome::PhoneVerificationRequired { .. }) => Err(
+            "Pickle asks this account for phone verification. Sign in once in the Pickle app, then try again."
+                .to_owned(),
+        ),
+        Err(err) => Err(explain(&err)),
+    }
 }
 
 /// What to tell the user when a sign-in call or a search fails.
@@ -1344,7 +1397,8 @@ async fn conversation_loop(
                     | Command::CompleteKakao { .. }
                     | Command::CancelKakao
                     | Command::SignInApple { .. }
-                    | Command::SignInToken { .. },
+                    | Command::SignInToken { .. }
+                    | Command::SignInPasskey,
                 ) => {}
             },
             page = next_archive_page(&mut live.archive.request), if live.archive.request.is_some() => {
