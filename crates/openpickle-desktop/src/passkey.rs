@@ -241,6 +241,16 @@ pub async fn get_assertion(
 }
 
 #[cfg(windows)]
+fn cancellable_options(id: &mut GUID) -> WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
+    WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
+        // The API ignores pCancellationId in assertion options before version 3.
+        dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_3,
+        pCancellationId: id,
+        ..Default::default()
+    }
+}
+
+#[cfg(windows)]
 fn native_assertion(
     api: &WebAuthn,
     owner_hwnd: std::num::NonZeroIsize,
@@ -274,11 +284,7 @@ fn native_assertion(
             pwszCredentialType: WEBAUTHN_CREDENTIAL_TYPE_PUBLIC_KEY,
         })
         .collect();
-    let mut options = WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS {
-        dwVersion: WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_2,
-        pCancellationId: &mut cancellation_id,
-        ..Default::default()
-    };
+    let mut options = cancellable_options(&mut cancellation_id);
     options.dwTimeoutMilliseconds = request.timeout_ms;
     options.CredentialList = WEBAUTHN_CREDENTIALS {
         cCredentials: credentials.len() as u32,
@@ -428,7 +434,12 @@ mod tests {
                 ..Default::default()
             }),
         };
-        drop(pending(1));
+        let mut dialog = pending(1);
+        let id = dialog.id.as_mut().unwrap();
+        let options = cancellable_options(id);
+        assert!(options.dwVersion >= WEBAUTHN_AUTHENTICATOR_GET_ASSERTION_OPTIONS_VERSION_3);
+        assert!(std::ptr::eq(options.pCancellationId, id));
+        drop(dialog);
         assert_eq!(CANCELLED_ID.load(Ordering::Relaxed), 1);
         let mut completed = pending(2);
         completed.id = None;
