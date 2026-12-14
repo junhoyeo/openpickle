@@ -41,7 +41,9 @@ jobs:
           shared-key: release-windows
       - name: Build and package OpenPickle
         shell: pwsh
-        run: ./crates/openpickle-desktop/windows/package.ps1
+        run: |
+          ./crates/openpickle-desktop/windows/package.ps1
+          cargo test --locked --release --target x86_64-pc-windows-msvc -p openpickle-desktop --lib passkey::tests
       - name: Start the packaged program once
         shell: pwsh
         run: ./crates/openpickle-desktop/windows/smoke.ps1
