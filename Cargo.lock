@@ -3922,6 +3922,7 @@ dependencies = [
  "dirs 6.0.0",
  "futures",
  "gpui",
+ "libc",
  "openpickle-api",
  "raw-window-handle",
  "reqwest",
