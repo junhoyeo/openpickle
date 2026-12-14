@@ -596,7 +596,7 @@ fn main() {
         .skip(1)
         .filter(|arg| arg.contains(':'))
         .collect();
-    // Load active Omarchy theme (or OPENPICKLE_OMARCHY_THEME override) before the first frame.
+    // Load the active Omarchy theme before the first frame.
     let _ = openpickle_desktop::theme::reload_omarchy();
     let started = std::time::Instant::now();
     Application::new()

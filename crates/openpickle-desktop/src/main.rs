@@ -59,7 +59,7 @@ fn main() {
         return;
     }
 
-    // Load active Omarchy theme (or OPENPICKLE_OMARCHY_THEME override) before the first frame.
+    // Load the active Omarchy theme before the first frame.
     let _ = openpickle_desktop::theme::reload_omarchy();
 
     // Started before GPUI so the cached conversation loads while the window is being created.

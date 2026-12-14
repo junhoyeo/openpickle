@@ -1,15 +1,10 @@
 //! Colors and sizes of the chat screen, read off the Figma frames (440 pt wide, dark).
 //!
-//! Theme precedence:
-//! 1. Explicit `OPENPICKLE_OMARCHY_THEME` env override (`off`/`default`/`none` opts out of Omarchy;
-//!    a file path loads that `colors.toml` or `openpickle.toml`).
-//! 2. On Linux / Omarchy, an active theme under `$XDG_STATE_HOME/omarchy/current/theme/` (falling
-//!    back to `$XDG_CONFIG_HOME/omarchy/current/theme/`): reads `colors.toml` (with full
-//!    `omarchy-theme-color` alias & `light.mode` compatibility) and applies any optional
-//!    `openpickle.toml` overrides generated from `~/.config/omarchy/themed/openpickle.toml.tpl`.
-//! 3. Otherwise, follows the OS light/dark appearance via [`attach_window_appearance`] (using
-//!    [`ThemePalette::default_light`] in light mode and the original Figma dark constants in dark
-//!    mode).
+//! On Linux, read the active Omarchy theme under `$XDG_STATE_HOME/omarchy/current/theme/`,
+//! falling back to `$XDG_CONFIG_HOME/omarchy/current/theme/`. Read `colors.toml` (including
+//! `omarchy-theme-color` aliases and `light.mode`) and apply optional `openpickle.toml`
+//! overrides generated from `~/.config/omarchy/themed/openpickle.toml.tpl`.
+//! Otherwise, follow the OS light/dark appearance via [`attach_window_appearance`].
 
 use std::{
     collections::HashMap,
@@ -615,10 +610,10 @@ fn ensure_dark_text_contrast(hex: u32) -> u32 {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct OmarchyPaths {
-    colors: Option<PathBuf>,
-    override_file: Option<PathBuf>,
-    theme_dir: Option<PathBuf>,
-    generation: Option<PathBuf>,
+    colors: PathBuf,
+    override_file: PathBuf,
+    theme_dir: PathBuf,
+    generation: PathBuf,
 }
 
 fn omarchy_base_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
@@ -635,137 +630,55 @@ fn omarchy_base_dirs() -> (Option<PathBuf>, Option<PathBuf>) {
     }
 }
 
-fn omarchy_paths_from(
-    env_override: Option<&str>,
-    state_dir: Option<&Path>,
-    config_dir: Option<&Path>,
-) -> Option<OmarchyPaths> {
-    if let Some(raw) = env_override {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || matches!(
-                trimmed.to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "default" | "none"
-            )
-        {
-            return None;
-        }
-        let path = PathBuf::from(trimmed);
-        let dir = path.parent().map(Path::to_path_buf);
-        let is_override_only = path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.eq_ignore_ascii_case("openpickle.toml"));
-        return Some(if is_override_only {
-            OmarchyPaths {
-                colors: dir
-                    .as_ref()
-                    .map(|d| d.join("colors.toml"))
-                    .filter(|p| p.is_file()),
-                override_file: Some(path),
-                theme_dir: dir,
-                generation: None,
-            }
-        } else {
-            OmarchyPaths {
-                override_file: dir
-                    .as_ref()
-                    .map(|d| d.join("openpickle.toml"))
-                    .filter(|p| p.is_file()),
-                colors: Some(path),
-                theme_dir: dir,
-                generation: None,
-            }
-        });
-    }
-
+fn omarchy_paths_from(state_dir: Option<&Path>, config_dir: Option<&Path>) -> Option<OmarchyPaths> {
     for base in [state_dir, config_dir].into_iter().flatten() {
-        let theme_dir = base.join("omarchy/current/theme");
+        let current_dir = base.join("omarchy/current");
+        let theme_dir = current_dir.join("theme");
         let colors = theme_dir.join("colors.toml");
-        let override_file = theme_dir.join("openpickle.toml");
-        if colors.is_file() || override_file.is_file() {
-            let generation = base.join("omarchy/current/theme.generation");
+        if colors.is_file() {
             return Some(OmarchyPaths {
-                colors: colors.is_file().then_some(colors),
-                override_file: override_file.is_file().then_some(override_file),
-                theme_dir: Some(theme_dir),
-                generation: generation.is_file().then_some(generation),
+                colors,
+                override_file: theme_dir.join("openpickle.toml"),
+                theme_dir,
+                generation: current_dir.join("theme.generation"),
             });
         }
     }
     None
 }
 
-fn omarchy_colors_path_from(
-    env_override: Option<&str>,
-    state_dir: Option<&Path>,
-    config_dir: Option<&Path>,
-) -> Option<PathBuf> {
-    omarchy_paths_from(env_override, state_dir, config_dir).and_then(|p| p.colors)
-}
-
 fn is_omarchy_swapping_in(state_dir: Option<&Path>, config_dir: Option<&Path>) -> bool {
     [state_dir, config_dir].into_iter().flatten().any(|base| {
         base.join("omarchy/current/next-theme/colors.toml")
             .is_file()
-            || base
-                .join("omarchy/current/next-theme/openpickle.toml")
-                .is_file()
     })
 }
 
 /// Resolves the active Omarchy `colors.toml` path, if any.
 pub fn omarchy_colors_path() -> Option<PathBuf> {
-    let env_override = std::env::var("OPENPICKLE_OMARCHY_THEME").ok();
     let (state_dir, config_dir) = omarchy_base_dirs();
-    omarchy_colors_path_from(
-        env_override.as_deref(),
-        state_dir.as_deref(),
-        config_dir.as_deref(),
-    )
+    omarchy_paths_from(state_dir.as_deref(), config_dir.as_deref()).map(|p| p.colors)
 }
 
 fn load_palette_from_paths(paths: &OmarchyPaths) -> Option<ThemePalette> {
-    let mut palette = paths
-        .colors
-        .as_deref()
-        .and_then(|p| fs::read_to_string(p).ok())
-        .and_then(|raw| ThemePalette::parse_toml_in(&raw, paths.theme_dir.as_deref()));
-
-    if let Some(override_path) = paths.override_file.as_deref()
-        && let Ok(override_raw) = fs::read_to_string(override_path)
-    {
-        if let Some(ref mut base) = palette {
-            base.apply_override_toml(&override_raw);
-        } else {
-            // Allow standalone `openpickle.toml` overrides when `colors.toml` is absent.
-            let mut standalone = DEFAULT_LIGHT;
-            if standalone.apply_override_toml(&override_raw) {
-                palette = Some(standalone);
-            }
-        }
+    let colors = fs::read_to_string(&paths.colors).ok()?;
+    let mut palette = ThemePalette::parse_toml_in(&colors, Some(&paths.theme_dir))?;
+    if let Ok(overrides) = fs::read_to_string(&paths.override_file) {
+        palette.apply_override_toml(&overrides);
     }
-    palette
+    Some(palette)
 }
 
 /// Reloads the Omarchy palette from disk if its metadata changed. Returns `true` when the active
 /// palette changed so callers can repaint open windows.
 pub fn reload_omarchy() -> bool {
-    let env_override = std::env::var("OPENPICKLE_OMARCHY_THEME").ok();
     let (state_dir, config_dir) = omarchy_base_dirs();
-
-    let paths = omarchy_paths_from(
-        env_override.as_deref(),
-        state_dir.as_deref(),
-        config_dir.as_deref(),
-    );
+    let paths = omarchy_paths_from(state_dir.as_deref(), config_dir.as_deref());
     let Some(paths) = paths else {
         // `omarchy-theme-set` swaps themes by `rm -rf current/theme && mv current/next-theme
         // current/theme`. If we wake right inside that window, keep the previous theme instead of
         // flashing back to the default palette.
-        if env_override.is_none()
-            && is_omarchy_swapping_in(state_dir.as_deref(), config_dir.as_deref())
-        {
+        if is_omarchy_swapping_in(state_dir.as_deref(), config_dir.as_deref()) {
             return false;
         }
         let Ok(mut guard) = OMARCHY.write() else {
@@ -779,13 +692,10 @@ pub fn reload_omarchy() -> bool {
     };
 
     let fingerprint = ThemeFingerprint {
-        colors: paths.colors.as_deref().and_then(FileStamp::of),
-        override_file: paths.override_file.as_deref().and_then(FileStamp::of),
-        light_mode_marker: paths
-            .theme_dir
-            .as_deref()
-            .is_some_and(|dir| dir.join("light.mode").is_file()),
-        generation: paths.generation.as_deref().and_then(FileStamp::of),
+        colors: FileStamp::of(&paths.colors),
+        override_file: FileStamp::of(&paths.override_file),
+        light_mode_marker: paths.theme_dir.join("light.mode").is_file(),
+        generation: FileStamp::of(&paths.generation),
     };
 
     if let Ok(guard) = OMARCHY.read()
@@ -863,137 +773,192 @@ pub fn spawn_theme_watcher(cx: &gpui::App) {
 }
 
 #[cfg(target_os = "linux")]
-fn watch_target_dirs() -> Vec<PathBuf> {
-    let mut dirs_to_watch = Vec::new();
-    if let Ok(raw) = std::env::var("OPENPICKLE_OMARCHY_THEME") {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty()
-            && !matches!(
-                trimmed.to_ascii_lowercase().as_str(),
-                "off" | "0" | "false" | "default" | "none"
-            )
-            && let Some(parent) = Path::new(trimmed).parent()
-            && parent.is_dir()
-        {
-            dirs_to_watch.push(parent.to_path_buf());
+struct LinuxThemeWatch {
+    child_dir: Option<&'static [u8]>,
+    files: &'static [&'static [u8]],
+}
+
+#[cfg(target_os = "linux")]
+struct LinuxThemeWatcher {
+    fd: std::os::fd::OwnedFd,
+    bases: [Option<PathBuf>; 2],
+    watches: HashMap<i32, Vec<LinuxThemeWatch>>,
+}
+
+#[cfg(target_os = "linux")]
+impl LinuxThemeWatcher {
+    fn new(state_dir: Option<PathBuf>, config_dir: Option<PathBuf>) -> std::io::Result<Self> {
+        use std::os::fd::FromRawFd;
+
+        // SAFETY: inotify_init1 with standard flags returns a new fd or -1.
+        let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+        if fd < 0 {
+            return Err(std::io::Error::last_os_error());
         }
-        return dirs_to_watch;
+        let mut watcher = Self {
+            // SAFETY: fd is newly opened and owned by the watcher.
+            fd: unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) },
+            bases: [state_dir, config_dir],
+            watches: HashMap::new(),
+        };
+        watcher.sync_watches();
+        Ok(watcher)
     }
 
-    let (state_dir, config_dir) = omarchy_base_dirs();
-    for base in [state_dir, config_dir].into_iter().flatten() {
-        for rel in ["omarchy/current/theme", "omarchy/current", "omarchy"] {
-            let candidate = base.join(rel);
-            if candidate.is_dir() && !dirs_to_watch.contains(&candidate) {
-                dirs_to_watch.push(candidate);
+    fn sync_watches(&mut self) {
+        use std::{ffi::CString, os::fd::AsRawFd, os::unix::ffi::OsStrExt};
+
+        let mask = libc::IN_ONLYDIR
+            | libc::IN_MOVED_TO
+            | libc::IN_MOVED_FROM
+            | libc::IN_CREATE
+            | libc::IN_CLOSE_WRITE
+            | libc::IN_DELETE
+            | libc::IN_DELETE_SELF
+            | libc::IN_MOVE_SELF
+            | libc::IN_ATTRIB;
+        let targets: [(&str, Option<&[u8]>, &[&[u8]]); 4] = [
+            ("", Some(b"omarchy"), &[]),
+            ("omarchy", Some(b"current"), &[]),
+            (
+                "omarchy/current",
+                Some(b"theme"),
+                &[b"theme.generation", b"next-theme"],
+            ),
+            (
+                "omarchy/current/theme",
+                None,
+                &[b"colors.toml", b"openpickle.toml", b"light.mode"],
+            ),
+        ];
+        let fd = self.fd.as_raw_fd();
+        let mut next = HashMap::<i32, Vec<LinuxThemeWatch>>::new();
+        for base in self.bases.iter().flatten() {
+            for (rel, child_dir, files) in targets {
+                let dir = base.join(rel);
+                let Ok(path) = CString::new(dir.as_os_str().as_bytes()) else {
+                    continue;
+                };
+                // SAFETY: fd is owned by self and path is NUL-terminated. Adding the same inode
+                // returns its existing descriptor; a replacement directory gets a new one.
+                let wd = unsafe { libc::inotify_add_watch(fd, path.as_ptr(), mask) };
+                if wd >= 0 {
+                    next.entry(wd)
+                        .or_default()
+                        .push(LinuxThemeWatch { child_dir, files });
+                }
             }
         }
+        for wd in self.watches.keys().filter(|wd| !next.contains_key(*wd)) {
+            // SAFETY: wd was previously assigned by this fd and is no longer needed.
+            unsafe { libc::inotify_rm_watch(fd, *wd) };
+        }
+        self.watches = next;
     }
-    dirs_to_watch
+
+    fn wait_for_change(&mut self, timeout_ms: i32) -> std::io::Result<bool> {
+        use std::{io, os::fd::AsRawFd};
+
+        let fd = self.fd.as_raw_fd();
+        let mut pfd = libc::pollfd {
+            fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        loop {
+            // SAFETY: pfd points to a single valid pollfd.
+            let ready = unsafe { libc::poll(&mut pfd, 1, timeout_ms) };
+            if ready == 0 {
+                return Ok(false);
+            }
+            if ready > 0 {
+                if (pfd.revents & libc::POLLIN) == 0 {
+                    return Err(io::Error::other("inotify descriptor is not readable"));
+                }
+                break;
+            }
+            let err = io::Error::last_os_error();
+            if err.kind() != io::ErrorKind::Interrupted {
+                return Err(err);
+            }
+        }
+
+        let mut buf = [0u8; 4096];
+        let mut changed = false;
+        let mut sync = false;
+        loop {
+            // SAFETY: reading from the owned nonblocking fd into a valid buffer.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = io::Error::last_os_error();
+                match err.kind() {
+                    io::ErrorKind::WouldBlock => break,
+                    io::ErrorKind::Interrupted => continue,
+                    _ => return Err(err),
+                }
+            }
+            if n == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+
+            let mut pending = &buf[..n as usize];
+            let header_size = size_of::<libc::inotify_event>();
+            while pending.len() >= header_size {
+                // SAFETY: pending has a complete header but need not be aligned.
+                let event = unsafe {
+                    pending
+                        .as_ptr()
+                        .cast::<libc::inotify_event>()
+                        .read_unaligned()
+                };
+                let (name, rest) = pending[header_size..].split_at(event.len as usize);
+                pending = rest;
+
+                // Removing a stale watch queues IN_IGNORED. It is not a filesystem change.
+                if (event.mask & libc::IN_IGNORED) != 0 {
+                    continue;
+                }
+                if (event.mask & libc::IN_Q_OVERFLOW) != 0 {
+                    sync = true;
+                    changed = true;
+                    continue;
+                }
+                let Some(watches) = self.watches.get(&event.wd) else {
+                    continue;
+                };
+                let name = name.split(|&byte| byte == 0).next().unwrap_or_default();
+                if (event.mask & (libc::IN_DELETE_SELF | libc::IN_MOVE_SELF | libc::IN_UNMOUNT))
+                    != 0
+                    || watches.iter().any(|watch| watch.child_dir == Some(name))
+                {
+                    sync = true;
+                    changed = true;
+                } else if watches.iter().any(|watch| watch.files.contains(&name)) {
+                    changed = true;
+                }
+            }
+        }
+        if sync {
+            self.sync_watches();
+        }
+        Ok(changed)
+    }
 }
 
 #[cfg(target_os = "linux")]
 fn linux_inotify_watch_loop(tx: futures::channel::mpsc::UnboundedSender<()>) {
-    use std::{ffi::CString, os::unix::ffi::OsStrExt, time::Duration};
-
-    // SAFETY: inotify_init1 with standard flags returns a new fd or -1.
-    let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
-    if fd < 0 {
-        // Fallback to lightweight metadata-stat polling if inotify is unavailable.
-        loop {
-            std::thread::sleep(Duration::from_secs(2));
-            if tx.unbounded_send(()).is_err() {
-                break;
-            }
-        }
+    let (state_dir, config_dir) = omarchy_base_dirs();
+    let Ok(mut watcher) = LinuxThemeWatcher::new(state_dir, config_dir) else {
+        return;
+    };
+    if watcher.watches.is_empty() || tx.unbounded_send(()).is_err() {
         return;
     }
-
-    let mask = libc::IN_MOVED_TO
-        | libc::IN_CREATE
-        | libc::IN_CLOSE_WRITE
-        | libc::IN_DELETE
-        | libc::IN_DELETE_SELF
-        | libc::IN_MOVE_SELF
-        | libc::IN_ATTRIB;
-
-    let mut active_wds: Vec<(PathBuf, i32)> = Vec::new();
-    let sync_watches = |active_wds: &mut Vec<(PathBuf, i32)>| {
-        let desired = watch_target_dirs();
-        active_wds.retain(|(path, wd)| {
-            if desired.contains(path) {
-                true
-            } else {
-                // SAFETY: removing a valid watch descriptor owned by `fd`.
-                unsafe { libc::inotify_rm_watch(fd, *wd) };
-                false
-            }
-        });
-        for path in desired {
-            if active_wds.iter().any(|(p, _)| p == &path) {
-                continue;
-            }
-            if let Ok(cpath) = CString::new(path.as_os_str().as_bytes()) {
-                // SAFETY: `fd` is a valid inotify fd and `cpath` is NUL-terminated.
-                let wd = unsafe { libc::inotify_add_watch(fd, cpath.as_ptr(), mask) };
-                if wd >= 0 {
-                    active_wds.push((path, wd));
-                }
-            }
-        }
-    };
-
-    sync_watches(&mut active_wds);
-
-    let mut buf = [0u8; 4096];
-    let mut pfd = libc::pollfd {
-        fd,
-        events: libc::POLLIN,
-        revents: 0,
-    };
-
-    loop {
-        // 5-second timeout re-syncs watches if `omarchy/current/theme` was recreated.
-        // SAFETY: `pfd` points to a single valid `pollfd` struct.
-        let ready = unsafe { libc::poll(&mut pfd, 1, 5_000) };
-        if ready < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
-
-        let mut had_event = false;
-        if ready > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            // Drain all pending inotify events.
-            loop {
-                // SAFETY: reading from valid non-blocking inotify `fd` into `buf`.
-                let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-                if n <= 0 {
-                    break;
-                }
-                had_event = true;
-            }
-            // Brief coalesce so `rm -rf current/theme && mv next-theme current/theme` settles.
-            std::thread::sleep(Duration::from_millis(25));
-            // Drop stale watch on replaced `current/theme` inode and re-attach to the new inode.
-            for (_, wd) in active_wds.drain(..) {
-                // SAFETY: removing a valid watch descriptor owned by `fd`.
-                unsafe { libc::inotify_rm_watch(fd, wd) };
-            }
-            sync_watches(&mut active_wds);
-        } else {
-            sync_watches(&mut active_wds);
-        }
-
-        if had_event && tx.unbounded_send(()).is_err() {
+    while let Ok(changed) = watcher.wait_for_change(-1) {
+        if changed && tx.unbounded_send(()).is_err() {
             break;
         }
     }
-
-    // SAFETY: closing our owned inotify file descriptor.
-    unsafe { libc::close(fd) };
 }
 
 /// Returns `true` when an Omarchy palette override is active.
@@ -1379,41 +1344,68 @@ link = "#268bd2"
     }
 
     #[test]
-    fn resolves_omarchy_path_precedence_and_opt_out() {
+    fn resolves_standard_omarchy_paths_in_order() {
         let root =
             std::env::temp_dir().join(format!("openpickle-omarchy-{}", uuid::Uuid::new_v4()));
         let state = root.join("state");
         let config = root.join("config");
         let state_file = state.join("omarchy/current/theme/colors.toml");
         let config_file = config.join("omarchy/current/theme/colors.toml");
+        let resolve = || omarchy_paths_from(Some(&state), Some(&config)).map(|p| p.colors);
+
+        let theme_dir = state_file.parent().unwrap();
+        fs::create_dir_all(theme_dir).unwrap();
+        fs::write(theme_dir.join("openpickle.toml"), "mode = \"dark\"\n").unwrap();
+        assert_eq!(resolve(), None);
+
         fs::create_dir_all(config_file.parent().unwrap()).unwrap();
         fs::write(&config_file, TOKYO_NIGHT).unwrap();
+        assert_eq!(resolve(), Some(config_file.clone()));
 
-        assert_eq!(
-            omarchy_colors_path_from(None, Some(&state), Some(&config)),
-            Some(config_file.clone())
-        );
+        fs::write(&state_file, TOKYO_NIGHT).unwrap();
+        assert_eq!(resolve(), Some(state_file.clone()));
 
-        fs::create_dir_all(state_file.parent().unwrap()).unwrap();
-        fs::write(&state_file, CATPPUCCIN_LATTE).unwrap();
-        assert_eq!(
-            omarchy_colors_path_from(None, Some(&state), Some(&config)),
-            Some(state_file.clone())
-        );
+        fs::write(&state_file, "# Incomplete palette").unwrap();
+        let paths = omarchy_paths_from(Some(&state), Some(&config)).unwrap();
+        assert!(load_palette_from_paths(&paths).is_none());
 
-        assert_eq!(
-            omarchy_colors_path_from(Some("off"), Some(&state), Some(&config)),
-            None
-        );
-        assert_eq!(
-            omarchy_colors_path_from(Some("default"), Some(&state), Some(&config)),
-            None
-        );
-        assert_eq!(
-            omarchy_colors_path_from(Some("/tmp/custom.toml"), Some(&state), Some(&config)),
-            Some(PathBuf::from("/tmp/custom.toml"))
-        );
+        fs::remove_file(&state_file).unwrap();
+        assert_eq!(resolve(), Some(config_file));
+        fs::remove_dir_all(root).unwrap();
+    }
 
-        fs::remove_dir_all(root).ok();
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn inotify_follows_theme_swaps_without_notifying_on_removed_watches() {
+        let root =
+            std::env::temp_dir().join(format!("openpickle-inotify-{}", uuid::Uuid::new_v4()));
+        let current = root.join("omarchy/current");
+        let theme = current.join("theme");
+        let next_theme = current.join("next-theme");
+        let old_theme = current.join("old-theme");
+        fs::create_dir_all(&theme).unwrap();
+        fs::create_dir(&next_theme).unwrap();
+        fs::write(theme.join("colors.toml"), TOKYO_NIGHT).unwrap();
+        fs::write(next_theme.join("colors.toml"), CATPPUCCIN_LATTE).unwrap();
+
+        let mut watcher = LinuxThemeWatcher::new(Some(root.clone()), None).unwrap();
+        fs::write(theme.join("colors.toml"), OMARCHY_EVERFOREST).unwrap();
+        assert!(watcher.wait_for_change(1000).unwrap());
+        assert!(!watcher.wait_for_change(0).unwrap());
+
+        // Move the old directory rather than deleting it so its watch must be removed explicitly.
+        fs::rename(&theme, &old_theme).unwrap();
+        fs::rename(&next_theme, &theme).unwrap();
+        assert!(watcher.wait_for_change(1000).unwrap());
+        assert!(!watcher.wait_for_change(0).unwrap());
+
+        fs::write(old_theme.join("colors.toml"), OMARCHY_WHITE).unwrap();
+        fs::write(theme.join("unrelated"), "").unwrap();
+        assert!(!watcher.wait_for_change(0).unwrap());
+
+        fs::write(theme.join("colors.toml"), OMARCHY_FLEXOKI_LIGHT).unwrap();
+        assert!(watcher.wait_for_change(1000).unwrap());
+        assert!(!watcher.wait_for_change(0).unwrap());
+        fs::remove_dir_all(root).unwrap();
     }
 }
