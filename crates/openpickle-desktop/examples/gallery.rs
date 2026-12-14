@@ -815,6 +815,9 @@ fn main() {
                 );
                 window.into()
             };
+            let _ = window.update(cx, |_, window, _| {
+                openpickle_desktop::theme::attach_window_appearance(window);
+            });
             steps::run(steps, window, cx);
             if !float {
                 cx.activate(true);
