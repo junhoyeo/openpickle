@@ -145,15 +145,15 @@ startup or the cost of reading and converting real cached history.
 ## Where things live
 
 Everything is under the user's application-support directory
-(`~/Library/Application Support/openpickle` on macOS, readable by you only, or
-`%APPDATA%\openpickle` on Windows, inside your user profile):
+(`~/Library/Application Support/openpickle` on macOS, `%APPDATA%\openpickle` on Windows,
+or `$XDG_DATA_HOME/openpickle` on Linux, normally `~/.local/share/openpickle`):
 
 - `session.json`: the login session. Its refresh token is single-use and
   replaced on every refresh, so the file is written atomically and only one instance of the app
   may use the data directory at a time. Removing this file alone leaves the cache on disk.
 - `cache/`: the room history as an append-only log, the character's picture, the last answers
   for Friends and Explore, the pictures of friends' characters and of offers, and a few small
-  files. See [Your data](../../README.md#your-data) for how signing out in v1.1.0
+  files. See [Your data](../../README.md#your-data) for how signing out
   clears the local session and cache. The log's format (`room.json`, `room-<id>.jsonl`, `identity.json`) is also read by the
   [`pickle-sessions`](../../skills/pickle-sessions/SKILL.md) skill, so a change to it should change
   the skill too. The app can display documents from older logs when the server's file note
