@@ -817,7 +817,12 @@ impl LinuxThemeWatcher {
             | libc::IN_DELETE_SELF
             | libc::IN_MOVE_SELF
             | libc::IN_ATTRIB;
-        let targets: [(&str, Option<&[u8]>, &[&[u8]]); 4] = [
+        type WatchTarget = (
+            &'static str,
+            Option<&'static [u8]>,
+            &'static [&'static [u8]],
+        );
+        let targets: [WatchTarget; 4] = [
             ("", Some(b"omarchy"), &[]),
             ("omarchy", Some(b"current"), &[]),
             (
