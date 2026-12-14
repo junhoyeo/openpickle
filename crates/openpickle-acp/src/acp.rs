@@ -2,7 +2,7 @@
 //!
 //! Aligned with T3 Code's `effect-acp` client (v1 negotiation), Zed, Codeg, and OpenCode.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, hash_map::Entry};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
@@ -532,6 +532,7 @@ impl SessionHandle {
                 if let Some(obj) = outcome
                     && obj.get("outcome").and_then(Value::as_str) == Some("selected")
                     && let Some(option_id) = obj.get("optionId").and_then(Value::as_str)
+                    && options.iter().any(|option| option.option_id == option_id)
                 {
                     return PermissionOutcome::Selected {
                         option_id: option_id.to_owned(),
@@ -609,7 +610,12 @@ where
     let mut in_flight_tasks = Vec::new();
 
     let mut lines = reader.lines();
-    while let Some(line) = lines.next_line().await? {
+    let read_result = loop {
+        let line = match lines.next_line().await {
+            Ok(Some(line)) => line,
+            Ok(None) => break Ok(()),
+            Err(err) => break Err(err),
+        };
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
@@ -677,18 +683,79 @@ where
             .cloned()
             .unwrap_or_default();
 
-        // Handle cancellation immediately on the read loop without spawning.
-        if method == "session/cancel" {
-            if let Some(sid) = params.get("sessionId").and_then(Value::as_str)
-                && let Some(cancel_tx) = active_turns.lock().await.get(sid)
-            {
+        // Apply cancellation in wire order, before spawning any follow-up work.
+        let closing_turn = if matches!(
+            method.as_str(),
+            "session/cancel" | "session/close" | "session/delete"
+        ) {
+            let turn = match params.get("sessionId").and_then(Value::as_str) {
+                Some(sid) => active_turns.lock().await.get(sid).cloned(),
+                None => None,
+            };
+            if let Some(cancel_tx) = &turn {
                 let _ = cancel_tx.send(true);
             }
-            if let Some(id) = id {
-                send_result(&out_tx, id, json!({}));
+            if method == "session/cancel" {
+                if let Some(id) = id {
+                    send_result(&out_tx, id, json!({}));
+                }
+                continue;
             }
-            continue;
-        }
+            turn
+        } else {
+            None
+        };
+
+        let prompt = if method == "session/prompt" {
+            let (session_id, blocks) = match prompt_params(&params) {
+                Ok(prompt) => prompt,
+                Err(err) => {
+                    if let Some(id) = id {
+                        send_error(&out_tx, id, err);
+                    }
+                    continue;
+                }
+            };
+            let (cancel_tx, cancel) = watch::channel(false);
+            {
+                let mut turns = active_turns.lock().await;
+                let Entry::Vacant(entry) = turns.entry(session_id.clone()) else {
+                    if let Some(id) = id {
+                        send_error(
+                            &out_tx,
+                            id,
+                            AcpError::new(
+                                error_codes::INVALID_REQUEST,
+                                "Agent is already processing a prompt for this session",
+                            ),
+                        );
+                    }
+                    continue;
+                };
+                entry.insert(cancel_tx);
+            }
+            let (text, images) = extract_prompt_blocks(blocks);
+            let cwd = session_cwds
+                .lock()
+                .await
+                .get(&session_id)
+                .cloned()
+                .unwrap_or_else(current_dir_string);
+            Some(PromptContext {
+                handle: SessionHandle {
+                    session_id,
+                    outbound: out_tx.clone(),
+                    pending_client_calls: pending_client_calls.clone(),
+                    next_call_id: next_call_id.clone(),
+                },
+                cwd,
+                text,
+                images,
+                cancel,
+            })
+        } else {
+            None
+        };
 
         let agent = agent.clone();
         let out_tx = out_tx.clone();
@@ -698,17 +765,32 @@ where
         let next_call_id = next_call_id.clone();
 
         let task = tokio::spawn(async move {
-            let outcome = dispatch(
-                agent,
-                &method,
-                &params,
-                &out_tx,
-                pending_client_calls,
-                active_turns,
-                session_cwds,
-                next_call_id,
-            )
-            .await;
+            let outcome = if let Some(ctx) = prompt {
+                let session_id = ctx.handle.session_id.clone();
+                let cancelled = *ctx.cancel.borrow();
+                let result = if cancelled {
+                    Ok(StopReason::Cancelled)
+                } else {
+                    agent.prompt(ctx).await
+                };
+                active_turns.lock().await.remove(&session_id);
+                result.map(|reason| (json!({ "stopReason": reason.as_str() }), Vec::new()))
+            } else {
+                // Let an active driver stop using the session before tearing down its state.
+                if let Some(turn) = closing_turn {
+                    turn.closed().await;
+                }
+                dispatch(
+                    agent,
+                    &method,
+                    &params,
+                    &out_tx,
+                    pending_client_calls,
+                    session_cwds,
+                    next_call_id,
+                )
+                .await
+            };
             if let Some(id) = id {
                 match outcome {
                     Ok((result, post_updates)) => {
@@ -723,12 +805,12 @@ where
         });
         in_flight_tasks.retain(|t: &tokio::task::JoinHandle<()>| !t.is_finished());
         in_flight_tasks.push(task);
-    }
+    };
 
     // Cancel any still-running turns when stdin closes and wait for spawned tasks to finish.
     {
-        let turns = active_turns.lock().await;
-        for tx in turns.values() {
+        let mut turns = active_turns.lock().await;
+        for (_, tx) in turns.drain() {
             let _ = tx.send(true);
         }
     }
@@ -743,30 +825,41 @@ where
     }
     drop(out_tx);
     let _ = writer_task.await;
-    Ok(())
+    read_result
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn dispatch<A: AcpAgent>(
     agent: Arc<A>,
     method: &str,
     params: &serde_json::Map<String, Value>,
     out_tx: &mpsc::UnboundedSender<Value>,
     pending_client_calls: PendingClientCalls,
-    active_turns: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
     session_cwds: Arc<Mutex<HashMap<String, String>>>,
     next_call_id: Arc<AtomicU64>,
 ) -> Result<(Value, Vec<Value>), AcpError> {
     match method {
-        "initialize" => Ok((
-            json!({
-                "protocolVersion": ACP_PROTOCOL_VERSION,
-                "agentCapabilities": agent.capabilities(),
-                "authMethods": agent.auth_methods(),
-                "agentInfo": agent.info(),
-            }),
-            Vec::new(),
-        )),
+        "initialize" => {
+            let mut auth_methods = agent.auth_methods();
+            let terminal_auth = params
+                .get("clientCapabilities")
+                .and_then(|capabilities| capabilities.pointer("/auth/terminal"))
+                .and_then(Value::as_bool)
+                .unwrap_or_default();
+            if !terminal_auth {
+                auth_methods.retain(|method| {
+                    method.get("type").and_then(Value::as_str) != Some("terminal")
+                });
+            }
+            Ok((
+                json!({
+                    "protocolVersion": ACP_PROTOCOL_VERSION,
+                    "agentCapabilities": agent.capabilities(),
+                    "authMethods": auth_methods,
+                    "agentInfo": agent.info(),
+                }),
+                Vec::new(),
+            ))
+        }
         "authenticate" | "auth/login" => {
             if agent.is_authenticated().await {
                 Ok((json!({}), Vec::new()))
@@ -815,7 +908,7 @@ async fn dispatch<A: AcpAgent>(
             let sessions = agent.list_sessions(cwd).await?;
             Ok((json!({ "sessions": sessions }), Vec::new()))
         }
-        "session/load" | "session/resume" => {
+        "session/load" => {
             let session_id = required_str(params, "sessionId")?;
             let cwd = extract_cwd(params);
             let handle = SessionHandle {
@@ -849,9 +942,6 @@ async fn dispatch<A: AcpAgent>(
         }
         "session/close" | "session/delete" => {
             if let Some(sid) = params.get("sessionId").and_then(Value::as_str) {
-                if let Some(tx) = active_turns.lock().await.remove(sid) {
-                    let _ = tx.send(true);
-                }
                 session_cwds.lock().await.remove(sid);
                 agent.close_session(sid.to_owned()).await;
             }
@@ -903,55 +993,20 @@ async fn dispatch<A: AcpAgent>(
             }));
             Ok((json!({}), Vec::new()))
         }
-        "session/prompt" => {
-            let session_id = required_str(params, "sessionId")?;
-            let (cancel_tx, cancel_rx) = watch::channel(false);
-            {
-                let mut turns = active_turns.lock().await;
-                if turns.contains_key(&session_id) {
-                    return Err(AcpError::new(
-                        error_codes::INVALID_REQUEST,
-                        "Agent is already processing a prompt for this session",
-                    ));
-                }
-                turns.insert(session_id.clone(), cancel_tx);
-            }
-            let prompt_blocks = params
-                .get("prompt")
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let (text, images) = extract_prompt_blocks(prompt_blocks);
-            let cwd = session_cwds
-                .lock()
-                .await
-                .get(&session_id)
-                .cloned()
-                .unwrap_or_else(current_dir_string);
-            let handle = SessionHandle {
-                session_id: session_id.clone(),
-                outbound: out_tx.clone(),
-                pending_client_calls,
-                next_call_id,
-            };
-            let result = agent
-                .prompt(PromptContext {
-                    handle,
-                    cwd,
-                    text,
-                    images,
-                    cancel: cancel_rx,
-                })
-                .await;
-            active_turns.lock().await.remove(&session_id);
-            let stop_reason = result?;
-            Ok((json!({ "stopReason": stop_reason.as_str() }), Vec::new()))
-        }
         _ => Err(AcpError::new(
             error_codes::METHOD_NOT_FOUND,
             format!("Method not found: {method}"),
         )),
     }
+}
+
+fn prompt_params(params: &serde_json::Map<String, Value>) -> Result<(String, &[Value]), AcpError> {
+    let session_id = required_str(params, "sessionId")?;
+    let blocks = params
+        .get("prompt")
+        .and_then(Value::as_array)
+        .ok_or_else(|| AcpError::invalid_params("prompt must be an array"))?;
+    Ok((session_id, blocks))
 }
 
 fn required_str(params: &serde_json::Map<String, Value>, key: &str) -> Result<String, AcpError> {
