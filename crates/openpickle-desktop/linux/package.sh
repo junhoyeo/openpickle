@@ -41,6 +41,7 @@ cp "$linux_dir/openpickle.desktop" "$stage/share/applications/openpickle.desktop
 cp "crates/openpickle-desktop/macos/AppIcon.png" "$stage/share/icons/hicolor/512x512/apps/openpickle.png"
 cp "$linux_dir/omarchy/theme-set-openpickle" "$stage/omarchy/theme-set-openpickle"
 cp "$linux_dir/omarchy/openpickle.lua" "$stage/omarchy/openpickle.lua"
+cp "$linux_dir/omarchy/openpickle.toml.tpl" "$stage/omarchy/openpickle.toml.tpl"
 cp "$linux_dir/install-omarchy.sh" "$stage/install.sh"
 cp "LICENSE" "$stage/LICENSE"
 chmod 755 "$stage/omarchy/theme-set-openpickle" "$stage/install.sh"

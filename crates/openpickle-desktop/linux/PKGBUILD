@@ -9,23 +9,25 @@ license=('MIT')
 depends=(
   'wayland'
   'libxkbcommon'
+  'libxkbcommon-x11'
+  'alsa-lib'
+  'libxcb'
   'vulkan-icd-loader'
   'fontconfig'
   'xdg-utils'
 )
 makedepends=(
   'rust'
-  'cargo'
   'pkgconf'
   'git'
 )
 optdepends=(
   'omarchy: automatic live theme sync via ~/.local/state/omarchy/current/theme/colors.toml'
 )
-source=("${pkgname}-${pkgver}.tar.gz::${url}/archive/refs/tags/v${pkgver}.tar.gz")
-sha256sums=('SKIP')
 
+# Build the same commit as this in-tree recipe, even before the first Linux release.
 prepare() {
+  git -C "${startdir}/../../.." archive --prefix="${pkgname}-${pkgver}/" HEAD | bsdtar -xf - -C "${srcdir}"
   cd "${srcdir}/${pkgname}-${pkgver}"
   export RUSTUP_TOOLCHAIN=stable
   cargo fetch --locked --target "$(rustc -vV | sed -n 's/host: //p')"
@@ -59,6 +61,8 @@ package() {
     "${pkgdir}/usr/share/openpickle/omarchy/theme-set-openpickle"
   install -Dm644 "crates/openpickle-desktop/linux/omarchy/openpickle.lua" \
     "${pkgdir}/usr/share/openpickle/omarchy/openpickle.lua"
+  install -Dm644 "crates/openpickle-desktop/linux/omarchy/openpickle.toml.tpl" \
+    "${pkgdir}/usr/share/openpickle/omarchy/openpickle.toml.tpl"
   install -Dm755 "crates/openpickle-desktop/linux/install-omarchy.sh" \
     "${pkgdir}/usr/share/openpickle/omarchy/install.sh"
 

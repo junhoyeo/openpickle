@@ -97,7 +97,9 @@ Match the release version to the filename. For v1.1.0, the packaging scripts pro
 | Apple Silicon Mac | `OpenPickle-1.1.0-arm64.dmg` |
 | Intel Mac | `OpenPickle-1.1.0-x86_64.dmg` |
 | Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.1.0-windows-x86_64.zip` |
-| Linux x86-64 (Arch / Omarchy / Wayland) | `OpenPickle-1.1.0-linux-x86_64.tar.gz` |
+
+Linux support was added after v1.1.0. Until a release includes the Linux tarball,
+build from source using the instructions below.
 
 The Windows release check opens a window from the unpacked executable. It does not test
 sign-in, Korean input or other in-app workflows. The [v1.0.0](https://github.com/junhoyeo/openpickle/releases/tag/v1.0.0)
@@ -121,7 +123,7 @@ stable Rust (1.98 was used). To build a package from the repository root:
   x86-64 zip in `target/windows/`. The build uses the MSVC Rust target and needs `fxc.exe` from
   the Windows SDK.
 - **Linux / Omarchy:** Run `./crates/openpickle-desktop/linux/package.sh` to build a tarball in
-  `target/linux/`, or run `./crates/openpickle-desktop/linux/install-omarchy.sh` to install the
+  `target/linux/`. After building, run `./crates/openpickle-desktop/linux/install-omarchy.sh` to install the
   binary, `.desktop` entry, Kakao URL scheme handler, and Omarchy `theme-set` hook in one step.
 
 ## Speed
