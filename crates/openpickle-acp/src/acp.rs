@@ -683,6 +683,39 @@ where
             .cloned()
             .unwrap_or_default();
 
+        // Finish routing changes before admitting the next prompt. Once a turn is reserved,
+        // changing its destination while the driver syncs could send it to another room.
+        let changing_room = matches!(
+            method.as_str(),
+            "session/set_model" | "session/set_config_option"
+        );
+        if changing_room
+            && let Some(sid) = params.get("sessionId").and_then(Value::as_str)
+            && active_turns.lock().await.contains_key(sid)
+        {
+            if let Some(id) = id {
+                send_error(
+                    &out_tx,
+                    id,
+                    AcpError::new(
+                        error_codes::INVALID_REQUEST,
+                        "Finish the prompt before changing rooms",
+                    ),
+                );
+            }
+            continue;
+        }
+        let logging_out = matches!(method.as_str(), "logout" | "auth/logout");
+        if logging_out {
+            // A pending turn may be waiting for a permission response on this very channel.
+            for cancel in active_turns.lock().await.values() {
+                let _ = cancel.send(true);
+            }
+            for task in in_flight_tasks.drain(..) {
+                let _ = task.await;
+            }
+        }
+
         // Apply cancellation in wire order, before spawning any follow-up work.
         let closing_turn = if matches!(
             method.as_str(),
@@ -803,8 +836,12 @@ where
                 }
             }
         });
-        in_flight_tasks.retain(|t: &tokio::task::JoinHandle<()>| !t.is_finished());
-        in_flight_tasks.push(task);
+        if changing_room || logging_out {
+            let _ = task.await;
+        } else {
+            in_flight_tasks.retain(|t: &tokio::task::JoinHandle<()>| !t.is_finished());
+            in_flight_tasks.push(task);
+        }
     };
 
     // Cancel any still-running turns when stdin closes and wait for spawned tasks to finish.

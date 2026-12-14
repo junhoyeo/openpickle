@@ -38,7 +38,7 @@ impl AcpAgent for MockAgent {
     }
 
     fn logout(&self) -> BoxFuture<'_, Result<(), AcpError>> {
-        unreachable!()
+        Box::pin(async { Ok(()) })
     }
 
     fn create_session(&self, _: String) -> BoxFuture<'_, Result<SessionSetup, AcpError>> {
@@ -173,6 +173,32 @@ async fn back_to_back_prompt_and_cancel_use_wire_order() {
         client.responses(1).await[&5]["result"]["stopReason"],
         "end_turn"
     );
+}
+
+#[tokio::test]
+async fn a_reserved_turn_cannot_switch_rooms_or_outlive_logout() {
+    let mut client = Client::new();
+    client
+        .send(&[
+            prompt(1, "a", "wait"),
+            request(
+                2,
+                "session/set_model",
+                json!({"sessionId":"a", "modelId":"b"}),
+            ),
+            request(
+                3,
+                "session/set_config_option",
+                json!({"sessionId":"a", "configId":"model", "value":"b"}),
+            ),
+            request(4, "auth/logout", json!({})),
+        ])
+        .await;
+    let messages = client.responses(4).await;
+    assert_eq!(messages[&1]["result"]["stopReason"], "cancelled");
+    assert_eq!(messages[&2]["error"]["code"], error_codes::INVALID_REQUEST);
+    assert_eq!(messages[&3]["error"]["code"], error_codes::INVALID_REQUEST);
+    assert_eq!(messages[&4]["result"], json!({}));
 }
 
 #[tokio::test]

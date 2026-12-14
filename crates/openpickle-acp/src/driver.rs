@@ -875,16 +875,24 @@ impl AcpAgent for PickleAcpDriver {
 
     fn logout(&self) -> BoxFuture<'_, Result<(), AcpError>> {
         Box::pin(async move {
+            let client = {
+                let mut st = self.state.lock().await;
+                st.rooms.clear();
+                st.session_rooms.clear();
+                st.session_last_seq.clear();
+                st.client.take()
+            };
+            if let Some(client) = client {
+                // Stop all clones and let any in-flight rotation finish before erasing the file.
+                client
+                    .close_login_session()
+                    .await
+                    .map_err(map_pickle_error)?;
+            }
             self.config
                 .store
                 .clear()
-                .map_err(|err| AcpError::internal(format!("Failed to clear session: {err}")))?;
-            let mut st = self.state.lock().await;
-            st.client = None;
-            st.rooms.clear();
-            st.session_rooms.clear();
-            st.session_last_seq.clear();
-            Ok(())
+                .map_err(|err| AcpError::internal(format!("Failed to clear session: {err}")))
         })
     }
 
