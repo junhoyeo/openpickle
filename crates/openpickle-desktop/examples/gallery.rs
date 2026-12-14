@@ -626,12 +626,16 @@ fn main() {
         .skip(1)
         .filter(|arg| arg.contains(':'))
         .collect();
+    // Load the active Omarchy theme before the first frame.
+    let _ = openpickle_desktop::theme::reload_omarchy();
     let started = std::time::Instant::now();
     Application::new()
         .with_assets(Assets)
         .run(move |cx: &mut App| {
             eprintln!("app ready after {:?}", started.elapsed());
             ui::bind_keys(cx);
+            #[cfg(target_os = "linux")]
+            openpickle_desktop::theme::spawn_theme_watcher(cx);
             // The untyped handle: a typed one would hold the root view while a step is played,
             // and the steps make the root view do things.
             let window: AnyWindowHandle = if login {
