@@ -923,6 +923,10 @@ impl Shell {
                 LoginEvent::SignInToken(login_session_token) => Command::SignInToken {
                     login_session_token: login_session_token.clone(),
                 },
+                #[cfg(windows)]
+                LoginEvent::SignInPasskey { owner_hwnd } => Command::SignInPasskey {
+                    owner_hwnd: *owner_hwnd,
+                },
             };
             this.commands.send(command).ok();
         }));

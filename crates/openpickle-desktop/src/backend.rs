@@ -451,6 +451,27 @@ async fn sign_in(
                     }
                 }
             }
+            #[cfg(windows)]
+            Command::SignInPasskey { owner_hwnd } => {
+                pending_id = None;
+                kakao_verifier = None;
+                let sign_in = passkey_sign_in(store, owner_hwnd);
+                tokio::pin!(sign_in);
+                loop {
+                    tokio::select! {
+                        biased;
+                        command = commands.recv() => match command {
+                            Some(Command::SignOut) => continue 'sign_in,
+                            None | Some(Command::Quit) => return Err(Ended::Closed),
+                            _ => {}
+                        },
+                        result = &mut sign_in => match result {
+                            Ok(signed_in) => return Ok(signed_in),
+                            Err(reason) => break reason,
+                        },
+                    }
+                }
+            }
             Command::Quit => break,
             Command::Send { .. }
             | Command::Search { .. }
@@ -477,6 +498,51 @@ async fn sign_in(
         updates.unbounded_send(Update::SignInFailed(failure)).ok();
     }
     Err(Ended::Closed)
+}
+
+/// Fetches Pickle's passkey options and trades the Windows WebAuthn assertion for a session.
+#[cfg(windows)]
+async fn passkey_sign_in(
+    store: &Store,
+    owner_hwnd: std::num::NonZeroIsize,
+) -> Result<(Session, String), String> {
+    let device_id = uuid::Uuid::new_v4().to_string().to_uppercase();
+    let client = PickleClient::new(ClientOptions {
+        device_id: Some(device_id.clone()),
+        ..Default::default()
+    })
+    .map_err(|err| format!("Could not set up connection to Pickle: {err}"))?;
+    let challenge = client
+        .start_passkey_auth()
+        .await
+        .map_err(|err| explain(&err))?;
+    let credential = crate::passkey::get_assertion(
+        owner_hwnd,
+        challenge.domain,
+        challenge.origin,
+        challenge.request_options_json,
+    )
+    .await?;
+    match client
+        .login_with_passkey(&credential, challenge.challenge_id.as_deref())
+        .await
+    {
+        Ok(SocialLoginOutcome::Issued(issued)) => {
+            let session = Session {
+                login_session_token: issued.login_session_token,
+                device_id,
+            };
+            store
+                .start_session(&session)
+                .map_err(|error| format!("Could not finish signing in on this computer: {error}"))?;
+            Ok((session, issued.login_session_jwt))
+        }
+        Ok(SocialLoginOutcome::PhoneVerificationRequired { .. }) => Err(
+            "Pickle asks this account for phone verification. Sign in once in the Pickle app, then try again."
+                .to_owned(),
+        ),
+        Err(err) => Err(explain(&err)),
+    }
 }
 
 /// What to tell the user when a sign-in call or a search fails.
@@ -1346,6 +1412,8 @@ async fn conversation_loop(
                     | Command::SignInApple { .. }
                     | Command::SignInToken { .. },
                 ) => {}
+                #[cfg(windows)]
+                Some(Command::SignInPasskey { .. }) => {}
             },
             page = next_archive_page(&mut live.archive.request), if live.archive.request.is_some() => {
                 if let Err(error) = live.finish_archive_page(page)
