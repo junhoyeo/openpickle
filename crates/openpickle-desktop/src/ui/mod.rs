@@ -71,6 +71,7 @@ pub fn window_options(cx: &App) -> WindowOptions {
         ))),
         window_min_size: Some(size(px(380.), px(560.))),
         titlebar: Some(titlebar_options()),
+        app_id: Some("openpickle".into()),
         ..Default::default()
     }
 }
@@ -190,7 +191,10 @@ fn own_face(picture: Option<ImageSource>, size: f32) -> impl IntoElement {
         .flex_none()
         .rounded_full()
         .overflow_hidden()
-        .bg(theme::color(theme::TEXT));
+        .bg(gpui::rgb(0xffffff))
+        .when(theme::is_light_mode(), |disc| {
+            disc.border_1().border_color(theme::color(theme::HAIRLINE))
+        });
     match picture {
         Some(source) => disc.child(
             img(source)

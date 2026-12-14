@@ -618,7 +618,7 @@ fn phone_card(surface: Div, call: &PhoneCallTranscript, path: &str, cx: &RowCont
                     div()
                         .text_size(px(12. * TRACKED))
                         .line_height(px(16.))
-                        .text_color(theme::alpha(0xffffff, 0.48))
+                        .text_color(theme::color(theme::TEXT_FAINT))
                         .truncate()
                         .child(label)
                 })),
@@ -743,7 +743,14 @@ fn text(content: &str, spans: &[Span], wrap: Option<Pixels>, cx: &RowContext) ->
                 ..Default::default()
             },
             SpanKind::Code => HighlightStyle {
-                background_color: Some(theme::alpha(0xffffff, 0.08).into()),
+                background_color: Some(
+                    if on_accent {
+                        theme::alpha(0x000000, 0.10)
+                    } else {
+                        theme::alpha(0xffffff, 0.08)
+                    }
+                    .into(),
+                ),
                 ..Default::default()
             },
             SpanKind::Muted => HighlightStyle {
