@@ -44,7 +44,8 @@ pub enum Command {
     /// Sign in using an independent Pickle `login_session_token` (`ls_...`).
     SignInToken { login_session_token: String },
     /// Sign in with a Pickle passkey through the Windows WebAuthn dialog.
-    SignInPasskey,
+    #[cfg(windows)]
+    SignInPasskey { owner_hwnd: std::num::NonZeroIsize },
     /// Send a message to the open conversation. The UI shows it already, under this id, which
     /// the server keeps for its copy. `offer` names the Explore offer the message asks for.
     Send {

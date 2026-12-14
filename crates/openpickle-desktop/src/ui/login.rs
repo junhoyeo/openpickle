@@ -27,7 +27,10 @@ pub enum LoginEvent {
     /// Sign in with an independent Pickle `login_session_token` (`ls_...`).
     SignInToken(String),
     /// Sign in with a Pickle passkey through the Windows WebAuthn dialog.
-    SignInPasskey,
+    #[cfg(windows)]
+    SignInPasskey {
+        owner_hwnd: std::num::NonZeroIsize,
+    },
 }
 
 enum Step {
@@ -228,13 +231,27 @@ impl LoginView {
         cx.notify();
     }
 
-    fn start_passkey(&mut self, cx: &mut Context<Self>) {
+    #[cfg(windows)]
+    fn start_passkey(&mut self, window: &Window, cx: &mut Context<Self>) {
+        use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+
         if self.busy || !matches!(self.step, Step::Phone { .. }) {
             return;
         }
+        let Ok(RawWindowHandle::Win32(handle)) =
+            HasWindowHandle::window_handle(window).map(|handle| handle.as_raw())
+        else {
+            self.error = Some(
+                "Could not open the Windows passkey dialog. Use another sign-in method.".into(),
+            );
+            cx.notify();
+            return;
+        };
         self.busy = true;
         self.error = None;
-        cx.emit(LoginEvent::SignInPasskey);
+        cx.emit(LoginEvent::SignInPasskey {
+            owner_hwnd: handle.hwnd,
+        });
         cx.notify();
     }
 
@@ -476,6 +493,29 @@ impl Render for LoginView {
                 )
             });
         if matches!(self.step, Step::Phone { .. }) {
+            #[cfg(windows)]
+            let passkey_button = crate::passkey::is_available().then(|| {
+                div()
+                    .id("passkey")
+                    .debug_selector(|| "passkey".into())
+                    .flex_1()
+                    .h(px(44.))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .rounded_full()
+                    .bg(theme::color(theme::CHROME))
+                    .border_1()
+                    .border_color(theme::color(theme::HAIRLINE))
+                    .text_size(theme::SMALL)
+                    .font_weight(FontWeight::MEDIUM)
+                    .when(self.busy, |button| button.opacity(0.5))
+                    .when(!self.busy, |button| button.cursor_pointer())
+                    .child("Passkey")
+                    .on_click(cx.listener(|this, _, window, cx| this.start_passkey(window, cx)))
+            });
+            #[cfg(not(windows))]
+            let passkey_button: Option<Stateful<Div>> = None;
             form = form
                 .child(
                     div()
@@ -546,29 +586,7 @@ impl Render for LoginView {
                                     this.start_token(window, cx);
                                 })),
                         )
-                        // Windows Hello can reach the phone's passkey over a QR code.
-                        .when(cfg!(windows), |row| {
-                            row.child(
-                                div()
-                                    .id("passkey")
-                                    .debug_selector(|| "passkey".into())
-                                    .flex_1()
-                                    .h(px(44.))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .rounded_full()
-                                    .bg(theme::color(theme::CHROME))
-                                    .border_1()
-                                    .border_color(theme::color(theme::HAIRLINE))
-                                    .text_size(theme::SMALL)
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .when(self.busy, |button| button.opacity(0.5))
-                                    .when(!self.busy, |button| button.cursor_pointer())
-                                    .child("Passkey")
-                                    .on_click(cx.listener(|this, _, _, cx| this.start_passkey(cx))),
-                            )
-                        }),
+                        .children(passkey_button),
                 );
         }
         if let Some(error) = &self.error {
@@ -666,7 +684,8 @@ mod tests {
                         nonce.as_deref().unwrap_or("")
                     ),
                     LoginEvent::SignInToken(tok) => format!("token:{tok}"),
-                    LoginEvent::SignInPasskey => "passkey".to_owned(),
+                    #[cfg(windows)]
+                    LoginEvent::SignInPasskey { .. } => "passkey".to_owned(),
                 });
             })
             .detach();

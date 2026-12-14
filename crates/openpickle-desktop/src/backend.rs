@@ -451,12 +451,25 @@ async fn sign_in(
                     }
                 }
             }
-            Command::SignInPasskey => {
+            #[cfg(windows)]
+            Command::SignInPasskey { owner_hwnd } => {
                 pending_id = None;
                 kakao_verifier = None;
-                match passkey_sign_in(store).await {
-                    Ok(signed_in) => return Ok(signed_in),
-                    Err(reason) => reason,
+                let sign_in = passkey_sign_in(store, owner_hwnd);
+                tokio::pin!(sign_in);
+                loop {
+                    tokio::select! {
+                        biased;
+                        command = commands.recv() => match command {
+                            Some(Command::SignOut) => continue 'sign_in,
+                            None | Some(Command::Quit) => return Err(Ended::Closed),
+                            _ => {}
+                        },
+                        result = &mut sign_in => match result {
+                            Ok(signed_in) => return Ok(signed_in),
+                            Err(reason) => break reason,
+                        },
+                    }
                 }
             }
             Command::Quit => break,
@@ -487,9 +500,12 @@ async fn sign_in(
     Err(Ended::Closed)
 }
 
-/// Fetches Pickle's passkey options, has Windows sign them (the phone signs over a QR code), and
-/// trades the assertion for a login session.
-async fn passkey_sign_in(store: &Store) -> Result<(Session, String), String> {
+/// Fetches Pickle's passkey options and trades the Windows WebAuthn assertion for a session.
+#[cfg(windows)]
+async fn passkey_sign_in(
+    store: &Store,
+    owner_hwnd: std::num::NonZeroIsize,
+) -> Result<(Session, String), String> {
     let device_id = uuid::Uuid::new_v4().to_string().to_uppercase();
     let client = PickleClient::new(ClientOptions {
         device_id: Some(device_id.clone()),
@@ -500,16 +516,13 @@ async fn passkey_sign_in(store: &Store) -> Result<(Session, String), String> {
         .start_passkey_auth()
         .await
         .map_err(|err| explain(&err))?;
-    let (rp_id, origin, options) = (
-        challenge.domain.clone(),
-        challenge.origin.clone(),
-        challenge.request_options_json.clone(),
-    );
-    let credential = tokio::task::spawn_blocking(move || {
-        crate::passkey::get_assertion(&rp_id, &origin, &options)
-    })
-    .await
-    .map_err(|_| "Passkey sign-in stopped unexpectedly.".to_owned())??;
+    let credential = crate::passkey::get_assertion(
+        owner_hwnd,
+        challenge.domain,
+        challenge.origin,
+        challenge.request_options_json,
+    )
+    .await?;
     match client
         .login_with_passkey(&credential, challenge.challenge_id.as_deref())
         .await
@@ -1397,9 +1410,10 @@ async fn conversation_loop(
                     | Command::CompleteKakao { .. }
                     | Command::CancelKakao
                     | Command::SignInApple { .. }
-                    | Command::SignInToken { .. }
-                    | Command::SignInPasskey,
+                    | Command::SignInToken { .. },
                 ) => {}
+                #[cfg(windows)]
+                Some(Command::SignInPasskey { .. }) => {}
             },
             page = next_archive_page(&mut live.archive.request), if live.archive.request.is_some() => {
                 if let Err(error) = live.finish_archive_page(page)
