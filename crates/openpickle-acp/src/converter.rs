@@ -45,7 +45,28 @@ pub fn render_pickle_message(
 /// defers rendering any trailing unclosed ```` ```card ```` fence until its closing ```` ``` ````
 /// arrives so partial card markup never breaks prefix monotonicity.
 pub fn render_pickle_message_streaming(raw: &str) -> String {
-    render_pickle_message_inner(raw, None, true)
+    // ACP chunks append; once sent, a partial entity or tag can't be replaced in-place.
+    let mut stable = raw;
+    if let Some((prefix, suffix)) = raw.rsplit_once('&')
+        && suffix.len() <= 10
+        && suffix
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'#')
+    {
+        stable = prefix;
+    }
+    if let Some((prefix, suffix)) = stable.rsplit_once('<')
+        && !suffix.contains('>')
+    {
+        stable = prefix;
+    }
+    for n in (1.."```card".len()).rev() {
+        if let Some(prefix) = stable.strip_suffix(&"```card"[..n]) {
+            stable = prefix;
+            break;
+        }
+    }
+    render_pickle_message_inner(stable, None, true)
 }
 
 fn render_pickle_message_inner(
@@ -839,6 +860,23 @@ mod tests {
         assert!(text.contains("**식당 예약 통화** (Live, 32s)"));
         assert!(text.contains("- **Pickle:** 내일 저녁 7시 2명 예약 가능할까요?"));
         assert!(text.contains("- **레스토랑:** 네 가능합니다! [keypad: `1`]"));
+    }
+
+    #[test]
+    fn streaming_waits_for_complete_entities_and_tags() {
+        let raw = "<bubble>가격 A &amp; B<br/>C &#39;ok&#39;</bubble>";
+        let complete = render_pickle_message(raw, None);
+        let mut previous = String::new();
+        for (i, _) in raw.char_indices() {
+            let partial = render_pickle_message_streaming(&raw[..i]);
+            assert!(
+                partial.starts_with(&previous),
+                "{previous:?} -> {partial:?}"
+            );
+            assert!(complete.starts_with(&partial));
+            previous = partial;
+        }
+        assert_eq!(render_pickle_message_streaming("hello ```ca"), "hello");
     }
 
     #[test]

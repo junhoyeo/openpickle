@@ -74,23 +74,14 @@ const ENVELOPE_TAGS: &[&str] = &[
     "t3_context",
 ];
 
-fn keep_t3_delegation_header_from_env() -> bool {
-    std::env::var("PICKLE_KEEP_T3_DELEGATION_HEADER")
-        .ok()
-        .is_some_and(|v| {
-            let trimmed = v.trim();
-            trimmed == "1" || trimmed.eq_ignore_ascii_case("true")
-        })
-}
-
 /// Parses a T3 Code prompt envelope using leading-anchor matching so literal mentions of
 /// `<runtime_info>` or `<t3_code_instructions>` inside ordinary user text are never stripped.
 ///
 /// Leading `[T3 Code: ...]` and `Act as ... sub-agent ...` delegation headers are extracted into
 /// [`ParsedPrompt::delegated_from`] and [`ParsedPrompt::subagent_role`], and stripped from
-/// [`ParsedPrompt::text`] by default unless `PICKLE_KEEP_T3_DELEGATION_HEADER=1` is set.
+/// [`ParsedPrompt::text`].
 pub fn parse_t3_prompt(raw: &str) -> ParsedPrompt {
-    parse_t3_prompt_with_options(raw, keep_t3_delegation_header_from_env())
+    parse_t3_prompt_with_options(raw, false)
 }
 
 /// Deterministic variant of [`parse_t3_prompt`] with explicit delegation header retention flag.
