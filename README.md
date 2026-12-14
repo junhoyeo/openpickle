@@ -19,9 +19,11 @@ servers the iOS app does, with your own account.
 ## What it does
 
 - **Chat with your Pickle from your desktop.** Bubbles, cards, timestamps and the composer follow
-  the iOS chat screen. Korean lines break between words, and the text field supports Korean input.
-- **Send files in chat.** Use **+** to pick files or drag them into the chat, then send them
-  with or without text. The app accepts up to 10 files per message and 20 MiB per file.
+  the iOS chat screen. The window follows the system light or dark appearance. Korean lines
+  break between words, including in request cards.
+- **Send files in chat.** Use **+**, drag a file into chat, or paste a supported clipboard
+  image or file. Press Enter to send it with or without a caption. Clipboard formats vary by OS.
+  The app accepts up to 10 files per message and 20 MiB per file.
   These are local limits; Pickle's server limits are unknown.
 - **Live.** Your message, the character's replies and what it is doing right now ("Searching
   Web…") arrive over the server's event stream as they happen.
@@ -39,7 +41,7 @@ servers the iOS app does, with your own account.
   information. The usage card opens the detailed, read-only Usage screen.
 - **Friends and invites.** The menu leads to your friends, and Invite to your invite link, how
   many invites are left and who joined with it.
-- **Search.** Cmd-F (Ctrl-F on Windows), or the search button in the menu, searches your
+- **Search.** Cmd-F (Ctrl-F on Windows or Linux), or the search button in the menu, searches your
   messages on Pickle's server. Select a result to jump to it; if it is not cached, the app
   first loads the nearby messages.
 - **Select and copy.** Drag across messages to select text, or right-click for Copy, Copy Message
@@ -49,7 +51,8 @@ servers the iOS app does, with your own account.
 - **Its own sign-in.** Sign in with your phone number and a texted code. On macOS and Linux,
   the app also offers [Continue with Kakao](crates/openpickle-desktop/README.md#kakao-sign-in-on-macos)
   (with a redirect URL paste fallback). The app gets a separate login session, so your phone stays
-  signed in.
+  signed in. On Windows, the Passkey button requires native WebAuthn API version 7 or newer.
+  Windows decides which devices to offer.
 - **Linux & Omarchy support.** Native Wayland (`app_id = "openpickle"`), automatic dark & light
   [Omarchy](https://omarchy.org) `colors.toml` live theme sync, single-instance Kakao OAuth
   callback handoff over a private Unix socket, and Arch/Omarchy packaging. See
@@ -95,16 +98,18 @@ python3 skills/pickle-sessions/scripts/pickle-sessions search "dinner" --since 2
 ## Get it
 
 Download the app from [GitHub Releases](https://github.com/junhoyeo/openpickle/releases).
-Match the release version to the filename. For v1.1.0, the packaging scripts produce:
+For v1.2.0, choose the desktop package for your platform:
 
 | Platform | File |
 | --- | --- |
-| Apple Silicon Mac | `OpenPickle-1.1.0-arm64.dmg` |
-| Intel Mac | `OpenPickle-1.1.0-x86_64.dmg` |
-| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.1.0-windows-x86_64.zip` |
+| Apple Silicon Mac | `OpenPickle-1.2.0-arm64.dmg` |
+| Intel Mac | `OpenPickle-1.2.0-x86_64.dmg` |
+| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.2.0-windows-x86_64.zip` |
+| Linux x86-64 | `OpenPickle-1.2.0-linux-x86_64.tar.gz` |
 
-Linux support was added after v1.1.0. Until a release includes the Linux tarball,
-build from source using the instructions below.
+On Linux, extract the archive and run `./install.sh` from the extracted directory. The
+[Linux guide](crates/openpickle-desktop/linux/README.md) covers Arch and Omarchy.
+The [ACP server](crates/openpickle-acp/README.md) builds separately from source.
 
 The Windows release check opens a window from the unpacked executable. It does not test
 sign-in, Korean input or other in-app workflows. The [v1.0.0](https://github.com/junhoyeo/openpickle/releases/tag/v1.0.0)
@@ -191,8 +196,8 @@ The notes on the API (endpoints, phone sign-in, login sessions, the event stream
 ## Your data
 
 - The app stores a login session and a copy of your conversation under
-  `~/Library/Application Support/openpickle` on macOS, readable by you only, or
-  `%APPDATA%\openpickle` on Windows, inside your user profile. In v1.1.0, choose
+  `~/Library/Application Support/openpickle` on macOS, `%APPDATA%\openpickle` on Windows,
+  or `$XDG_DATA_HOME/openpickle` (normally `~/.local/share/openpickle`) on Linux. Choose
   **My Pickle → Sign out** to remove this desktop login and its local chat cache. This does not
   sign your phone out. Files you saved to Downloads are separate and are not removed.
 - The login session holds a single-use refresh token that changes on every refresh. Only one
