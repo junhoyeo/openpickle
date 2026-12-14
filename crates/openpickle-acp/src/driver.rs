@@ -1,6 +1,7 @@
 //! Pickle ACP driver backed directly by [`openpickle_api::PickleClient`].
 
 use std::collections::{HashMap, HashSet};
+use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -47,7 +48,14 @@ const TERMINAL_HANDOFF_STATES: &[&str] = &[
     "expired",
 ];
 
-const FAILED_HANDOFF_STATES: &[&str] = &["failed", "error", "aborted", "expired"];
+const FAILED_HANDOFF_STATES: &[&str] = &[
+    "failed",
+    "error",
+    "aborted",
+    "expired",
+    "cancelled",
+    "canceled",
+];
 
 #[derive(Clone, Debug)]
 pub struct DriverConfig {
@@ -99,6 +107,8 @@ struct ActiveHandoff {
 
 struct TurnTracker {
     emitted_by_msg: HashMap<String, String>,
+    pending_partials: HashSet<String>,
+    final_messages: HashSet<String>,
     emitted_attachments: HashSet<String>,
     handled_requests: HashSet<String>,
     seen_subagents: HashSet<String>,
@@ -381,24 +391,9 @@ impl PickleAcpDriver {
         }]
     }
 
-    async fn resolve_room_id(&self, session_id: &str, rooms: &[Room]) -> String {
-        if let Some(mapped) = self.state.lock().await.session_rooms.get(session_id) {
-            return mapped.clone();
-        }
-        if let Some(rest) = session_id.strip_prefix("pickle:")
-            && let Some(exact) = rooms
-                .iter()
-                .find(|r| r.room_id == rest || rest.starts_with(&format!("{}:", r.room_id)))
-        {
-            return exact.room_id.clone();
-        }
-        rooms
-            .iter()
-            .find(|r| r.kind == "character" && !r.observer)
-            .or_else(|| rooms.iter().find(|r| !r.observer))
-            .or_else(|| rooms.first())
-            .map(|r| r.room_id.clone())
-            .unwrap_or_default()
+    fn listed_room<'a>(session_id: &str, rooms: &'a [Room]) -> Option<&'a Room> {
+        let room_id = session_id.strip_prefix("pickle:")?;
+        rooms.iter().find(|room| room.room_id == room_id)
     }
 
     async fn handle_slash_command(
@@ -579,7 +574,6 @@ impl PickleAcpDriver {
     async fn handle_agent_request(
         &self,
         client: &PickleClient,
-        room_id: &str,
         request_id: &str,
         req: &AgentRequest,
         handle: &SessionHandle,
@@ -608,7 +602,6 @@ impl PickleAcpDriver {
                 }
                 let perm_options: Vec<PermissionOption> = indexed
                     .iter()
-                    .take(4)
                     .map(|(orig_idx, opt)| {
                         let is_rec = req.recommended == Some(*orig_idx as i64);
                         let label = clean_pickle_text(&opt.label);
@@ -638,23 +631,14 @@ impl PickleAcpDriver {
                         cancel,
                     )
                     .await;
-                if let PermissionOutcome::Selected { option_id } = outcome {
-                    let answer = ChatRequestAnswer::option(option_id.clone());
-                    if client
-                        .answer_chat_request(request_id, &answer)
+                if let PermissionOutcome::Selected { option_id } = outcome
+                    && !*cancel.borrow()
+                    && client
+                        .answer_chat_request(request_id, &ChatRequestAnswer::option(option_id))
                         .await
                         .is_err()
-                    {
-                        // Fallback to plain-text reply (piratetalk/oheasy pattern).
-                        let chosen_label = raw_opts
-                            .iter()
-                            .find(|o| o.id == option_id)
-                            .map(|o| clean_pickle_text(&o.label))
-                            .unwrap_or(option_id);
-                        let _ = client
-                            .send_message(room_id, &chosen_label, SendMessageOptions::default())
-                            .await;
-                    }
+                {
+                    handle.send_text("\n\n> Could not confirm the choice. Check its status in the Pickle mobile app.", None);
                 }
             }
             "card" => {
@@ -697,25 +681,14 @@ impl PickleAcpDriver {
                         cancel,
                     )
                     .await;
-                let action = match outcome {
-                    PermissionOutcome::Selected { option_id } => option_id,
-                    PermissionOutcome::Cancelled => "cancel".into(),
-                };
-                let answer = ChatRequestAnswer::action(action.clone());
-                if client
-                    .answer_chat_request(request_id, &answer)
-                    .await
-                    .is_err()
+                if let PermissionOutcome::Selected { option_id } = outcome
                     && !*cancel.borrow()
+                    && client
+                        .answer_chat_request(request_id, &ChatRequestAnswer::action(option_id))
+                        .await
+                        .is_err()
                 {
-                    let fallback = if action == "approve" {
-                        "승인"
-                    } else {
-                        "취소"
-                    };
-                    let _ = client
-                        .send_message(room_id, fallback, SendMessageOptions::default())
-                        .await;
+                    handle.send_text("\n\n> Could not confirm that Pickle received the answer. Check the request in the Pickle mobile app.", None);
                 }
             }
             "login" => {
@@ -770,22 +743,8 @@ impl PickleAcpDriver {
                 }
             }
             "otp" => {
-                let target = if service.is_empty() {
-                    "verification"
-                } else {
-                    service
-                };
-                let prompt = if question.is_empty() {
-                    format!(
-                        "Enter the {target} verification code in your next reply here, or enter it in the Pickle phone app."
-                    )
-                } else {
-                    format!(
-                        "{question} *(T3 Code does not render Pickle's popup input card — reply with the code here or enter it in the Pickle phone app.)*"
-                    )
-                };
                 handle.send_text(
-                    &format!("\n\n> **OTP requested ({target})**: {prompt}"),
+                    "\n\n> **OTP requested**: Enter the verification code only in the Pickle mobile app. Do not share it in this chat.",
                     None,
                 );
             }
@@ -867,7 +826,6 @@ impl AcpAgent for PickleAcpDriver {
             },
             "sessionCapabilities": {
                 "list": {},
-                "resume": {},
             },
             "auth": {
                 "logout": {},
@@ -877,13 +835,6 @@ impl AcpAgent for PickleAcpDriver {
 
     fn auth_methods(&self) -> Vec<Value> {
         vec![
-            json!({
-                "type": "terminal",
-                "id": "pickle-passkey",
-                "name": "Passkey Sign-in (iPhone QR / FIDO2 key)",
-                "description": "Sign in with a Passkey (iPhone caBLE QR code or USB FIDO2 key) added from Pickle iOS → 계정 보호 → 패스키 추가. Experimental: Pickle stores those passkeys on its own backend (api/login-sessions/passkey-options), not as credentials this client can verify, so the sign-in may not complete.",
-                "args": ["login", "--method", "passkey"],
-            }),
             json!({
                 "type": "terminal",
                 "id": "pickle-kakao",
@@ -904,13 +855,6 @@ impl AcpAgent for PickleAcpDriver {
                 "name": "Phone SMS Sign-in",
                 "description": "Sign in to Pickle via 6-digit SMS code (keeps your phone and desktop app signed in).",
                 "args": ["login", "--method", "sms"],
-            }),
-            json!({
-                "type": "terminal",
-                "id": "pickle-apple",
-                "name": "Apple Web Sign-in (Experimental)",
-                "description": "Attempt Apple Web OAuth (currently blocked by Pickle's Apple Return URL configuration; prefer Passkey Sign-in for Apple accounts).",
-                "args": ["login", "--method", "apple"],
             }),
             json!({
                 "type": "env_var",
@@ -953,11 +897,7 @@ impl AcpAgent for PickleAcpDriver {
                 .or_else(|| rooms.iter().find(|r| !r.observer))
                 .or_else(|| rooms.first())
                 .ok_or_else(|| AcpError::internal("No Pickle rooms found for this account."))?;
-            let session_id = format!(
-                "pickle:{}:{}",
-                primary.room_id,
-                &uuid::Uuid::new_v4().to_string()[..8]
-            );
+            let session_id = format!("pickle-session:{}", uuid::Uuid::new_v4());
             {
                 let mut st = self.state.lock().await;
                 st.session_rooms
@@ -998,60 +938,96 @@ impl AcpAgent for PickleAcpDriver {
     ) -> BoxFuture<'_, Result<SessionSetup, AcpError>> {
         Box::pin(async move {
             let (client, rooms) = self.ensure_synced().await?;
-            let room_id = self.resolve_room_id(&session_id, &rooms).await;
-            let room_seq = rooms
-                .iter()
-                .find(|r| r.room_id == room_id)
-                .map(|r| r.last_seq)
-                .unwrap_or(0);
-            let mut max_seq = room_seq;
-
-            if let Some(room) = rooms.iter().find(|r| r.room_id == room_id) {
-                let label = Self::room_label(room);
-                handle.send_session_info(Some(&label), None);
+            let active_room_id = self
+                .state
+                .lock()
+                .await
+                .session_rooms
+                .get(&session_id)
+                .cloned();
+            let room = if session_id.starts_with("pickle:") {
+                Self::listed_room(&session_id, &rooms)
+            } else {
+                active_room_id
+                    .as_deref()
+                    .and_then(|room_id| rooms.iter().find(|room| room.room_id == room_id))
             }
-
-            if let Ok(history) = client.get_history(&room_id).await {
-                max_seq = max_seq.max(history.head_seq);
-                let start = history.messages.len().saturating_sub(20);
-                for item in &history.messages[start..] {
-                    max_seq = max_seq.max(item.seq);
-                    let body = converter::render_pickle_message(
-                        item.text.as_deref().unwrap_or(""),
-                        item.app_references.as_ref(),
-                    );
-                    let text = match item
-                        .reply_to
-                        .as_ref()
-                        .and_then(converter::format_reply_quote)
-                    {
-                        Some(quote) if !body.is_empty() => format!("{quote}\n\n{body}"),
-                        Some(quote) => quote,
-                        None => body,
-                    };
-                    if item.role == "user" {
-                        if !text.is_empty() {
-                            handle.send_user_text(&text, Some(&item.id));
-                        }
-                    } else if item.role == "assistant" {
-                        if !text.is_empty() {
-                            handle.send_text(&text, Some(&item.id));
-                        }
-                        converter::emit_history_attachments(item, &handle, Some(&item.id));
-                    }
+            .ok_or_else(|| {
+                AcpError::invalid_params("Unknown Pickle session or unavailable room")
+            })?;
+            let room_id = &room.room_id;
+            let history = client
+                .get_history(room_id)
+                .await
+                .map_err(map_pickle_error)?;
+            let mut max_seq = room.last_seq.max(history.head_seq);
+            let mut messages = history.messages;
+            let mut before = messages.iter().map(|item| item.seq).min().unwrap_or(0);
+            while before > 1 {
+                let page = client
+                    .get_history_page(room_id, before, 250)
+                    .await
+                    .map_err(map_pickle_error)?;
+                messages.extend(page.messages);
+                if !page.has_more {
+                    break;
                 }
+                if page.next_before <= 0 || page.next_before >= before {
+                    return Err(AcpError::internal(
+                        "Pickle history pagination did not advance",
+                    ));
+                }
+                before = page.next_before;
             }
-
+            messages.sort_unstable_by_key(|item| item.seq);
+            max_seq = max_seq.max(messages.last().map_or(0, |item| item.seq));
             {
                 let mut st = self.state.lock().await;
+                if st.session_rooms.get(&session_id) != active_room_id.as_ref() {
+                    return Err(AcpError::invalid_params(
+                        "Pickle session changed while loading",
+                    ));
+                }
                 st.session_rooms.insert(session_id.clone(), room_id.clone());
                 st.session_last_seq
                     .insert((session_id.clone(), room_id.clone()), max_seq);
             }
 
+            handle.send_session_info(Some(&Self::room_label(room)), None);
+            for item in &messages {
+                let body = converter::render_pickle_message(
+                    item.text.as_deref().unwrap_or(""),
+                    item.app_references.as_ref(),
+                );
+                let text = match item
+                    .reply_to
+                    .as_ref()
+                    .and_then(converter::format_reply_quote)
+                {
+                    Some(quote) if !body.is_empty() => format!("{quote}\n\n{body}"),
+                    Some(quote) => quote,
+                    None => body,
+                };
+                if item.role == "user" {
+                    if !text.is_empty() {
+                        handle.send_user_text(&text, Some(&item.id));
+                    }
+                } else if item.role == "assistant" {
+                    if !text.is_empty() {
+                        handle.send_text(&text, Some(&item.id));
+                    }
+                    converter::emit_history_attachments(item, &handle, Some(&item.id));
+                }
+            }
+
+            let options_rooms = if Self::listed_room(&session_id, &rooms).is_some() {
+                std::slice::from_ref(room)
+            } else {
+                &rooms
+            };
             Ok(SessionSetup {
                 session_id,
-                config_options: Self::build_config_options(&rooms, &room_id),
+                config_options: Self::build_config_options(options_rooms, room_id),
                 available_commands: Self::available_commands(),
             })
         })
@@ -1065,22 +1041,39 @@ impl AcpAgent for PickleAcpDriver {
     ) -> BoxFuture<'_, Result<Vec<SessionConfigOption>, AcpError>> {
         Box::pin(async move {
             let mut st = self.state.lock().await;
-            if config_id == "model" {
-                st.session_rooms.insert(session_id.clone(), value.clone());
-                if let Some(room) = st.rooms.iter().find(|r| r.room_id == value) {
-                    let seq = room.last_seq;
-                    st.session_last_seq
-                        .entry((session_id.clone(), value.clone()))
-                        .or_insert(seq);
-                }
-            }
             let current = st
                 .session_rooms
                 .get(&session_id)
                 .cloned()
-                .or_else(|| st.rooms.first().map(|r| r.room_id.clone()))
-                .unwrap_or(value);
-            Ok(Self::build_config_options(&st.rooms, &current))
+                .ok_or_else(|| AcpError::invalid_params("Unknown Pickle session"))?;
+            if session_id.starts_with("pickle:") {
+                let room = Self::listed_room(&session_id, &st.rooms).ok_or_else(|| {
+                    AcpError::invalid_params("Pickle room is no longer available")
+                })?;
+                if config_id == "model" && value != current {
+                    return Err(AcpError::invalid_params(
+                        "A listed session is bound to its room",
+                    ));
+                }
+                return Ok(Self::build_config_options(
+                    std::slice::from_ref(room),
+                    &current,
+                ));
+            }
+            if config_id != "model" {
+                return Ok(Self::build_config_options(&st.rooms, &current));
+            }
+            let seq = st
+                .rooms
+                .iter()
+                .find(|room| room.room_id == value && !room.observer)
+                .map(|room| room.last_seq)
+                .ok_or_else(|| AcpError::invalid_params("Unknown or read-only Pickle room"))?;
+            st.session_rooms.insert(session_id.clone(), value.clone());
+            st.session_last_seq
+                .entry((session_id, value.clone()))
+                .or_insert(seq);
+            Ok(Self::build_config_options(&st.rooms, &value))
         })
     }
 
@@ -1094,12 +1087,25 @@ impl AcpAgent for PickleAcpDriver {
 
     fn prompt(&self, mut ctx: PromptContext) -> BoxFuture<'_, Result<StopReason, AcpError>> {
         Box::pin(async move {
-            let (client, rooms) = self.ensure_synced().await?;
+            let Some(synced) = before_cancel(&mut ctx.cancel, self.ensure_synced()).await else {
+                return Ok(StopReason::Cancelled);
+            };
+            let (client, rooms) = synced?;
             let session_id = ctx.handle.session_id().to_owned();
-            let room_id = self.resolve_room_id(&session_id, &rooms).await;
-            if room_id.is_empty() {
-                ctx.handle.send_text("No Pickle room available.", None);
-                return Ok(StopReason::EndTurn);
+            let room_id = self
+                .state
+                .lock()
+                .await
+                .session_rooms
+                .get(&session_id)
+                .cloned()
+                .ok_or_else(|| AcpError::invalid_params("Unknown Pickle session"))?;
+            let room_meta = rooms
+                .iter()
+                .find(|room| room.room_id == room_id)
+                .ok_or_else(|| AcpError::invalid_params("Pickle room is no longer available"))?;
+            if *ctx.cancel.borrow() {
+                return Ok(StopReason::Cancelled);
             }
 
             let parsed_prompt = parse_t3_prompt(&ctx.text);
@@ -1111,11 +1117,8 @@ impl AcpAgent for PickleAcpDriver {
                 return Ok(StopReason::EndTurn);
             }
 
-            let room_meta = rooms.iter().find(|r| r.room_id == room_id);
-            if let Some(room) = room_meta
-                && room.observer
-            {
-                let label = Self::room_label(room);
+            if room_meta.observer {
+                let label = Self::room_label(room_meta);
                 ctx.handle.send_text(
                     &format!(
                         "This Pickle room (**{label}**) is read-only (`observer=true`: your character chatting with a friend's character). Switch the room selector to your main Pickle character room to send messages."
@@ -1124,7 +1127,7 @@ impl AcpAgent for PickleAcpDriver {
                 );
                 return Ok(StopReason::EndTurn);
             }
-            let is_primary_character_room = room_meta.is_none_or(|r| r.kind == "character");
+            let is_primary_character_room = room_meta.kind == "character";
 
             // Serialize turns targeting the same Pickle room so parallel subagents never
             // cross-contaminate SSE frames, activities, or responder_finished signals.
@@ -1140,7 +1143,7 @@ impl AcpAgent for PickleAcpDriver {
                     .find(|r| r.room_id == room_id)
                     .map(|r| r.last_seq)
                     .unwrap_or(0)
-                    .max(room_meta.map(|r| r.last_seq).unwrap_or(0));
+                    .max(room_meta.last_seq);
                 let prev_seq = st
                     .session_last_seq
                     .get(&(session_id.clone(), room_id.clone()))
@@ -1150,6 +1153,8 @@ impl AcpAgent for PickleAcpDriver {
 
             let mut tracker = TurnTracker {
                 emitted_by_msg: HashMap::new(),
+                pending_partials: HashSet::new(),
+                final_messages: HashSet::new(),
                 emitted_attachments: HashSet::new(),
                 handled_requests: HashSet::new(),
                 seen_subagents: HashSet::new(),
@@ -1173,9 +1178,15 @@ impl AcpAgent for PickleAcpDriver {
                         true,
                     )
                     .await;
-                last_seq = last_seq.max(caught_up_seq).max(current_room_seq);
-            } else {
-                last_seq = last_seq.max(current_room_seq);
+                if !*ctx.cancel.borrow() && caught_up_seq < current_room_seq {
+                    return Err(AcpError::internal(
+                        "Could not catch up on Pickle room history; message was not sent",
+                    ));
+                }
+                last_seq = last_seq.max(caught_up_seq);
+            }
+            if *ctx.cancel.borrow() {
+                return Ok(StopReason::Cancelled);
             }
             let turn_start_seq = last_seq;
             let mut delta_cursor = turn_start_seq;
@@ -1192,10 +1203,13 @@ impl AcpAgent for PickleAcpDriver {
                     AcpError::invalid_params(format!("Invalid image attachment: {err}"))
                 })?;
                 let upload_id = uuid::Uuid::new_v4().to_string();
-                let uploaded = client
-                    .upload_attachment(&file, &upload_id)
-                    .await
-                    .map_err(map_pickle_error)?;
+                let Some(uploaded) =
+                    before_cancel(&mut ctx.cancel, client.upload_attachment(&file, &upload_id))
+                        .await
+                else {
+                    return Ok(StopReason::Cancelled);
+                };
+                let uploaded = uploaded.map_err(map_pickle_error)?;
                 if !uploaded.reference.is_empty() {
                     attachments.push(uploaded.reference);
                 }
@@ -1208,24 +1222,32 @@ impl AcpAgent for PickleAcpDriver {
                         dyn futures_util::Stream<Item = openpickle_api::Result<PickleEvent>> + Send,
                     >,
                 >,
-            > = client.events().await.ok().map(|s| Box::pin(s) as _);
+            > = match before_cancel(&mut ctx.cancel, client.events()).await {
+                Some(events) => events.ok().map(|s| Box::pin(s) as _),
+                None => return Ok(StopReason::Cancelled),
+            };
 
-            client
-                .send_message(
+            let Some(sent) = before_cancel(
+                &mut ctx.cancel,
+                client.send_message(
                     &room_id,
                     &user_text,
                     SendMessageOptions {
                         attachments,
                         ..Default::default()
                     },
-                )
-                .await
-                .map_err(map_pickle_error)?;
+                ),
+            )
+            .await
+            else {
+                return Ok(StopReason::Cancelled);
+            };
+            sent.map_err(map_pickle_error)?;
 
             let mut activity_tool_calls: HashSet<String> = HashSet::new();
             let mut pending_handoffs: HashMap<String, ActiveHandoff> = HashMap::new();
             let mut last_thought_label: Option<String> = None;
-            let mut received_any_assistant = false;
+            let mut received_final_response = false;
             let mut saw_subagent = false;
             let mut subagent_max_seq: i64 = turn_start_seq;
             let mut post_handoff_assistant_received = false;
@@ -1257,6 +1279,7 @@ impl AcpAgent for PickleAcpDriver {
 
                     let mut next_wake = effective_deadline;
                     if !active_handoffs
+                        && tracker.pending_partials.is_empty()
                         && let Some(q) = quiet_deadline
                         && q < next_wake
                     {
@@ -1266,6 +1289,7 @@ impl AcpAgent for PickleAcpDriver {
                         next_wake = next_handoff_poll;
                     }
                     if (sse_stream.is_none()
+                        || !tracker.pending_partials.is_empty()
                         || (saw_subagent && !active_handoffs && !post_handoff_assistant_received))
                         && next_delta_poll < next_wake
                     {
@@ -1300,10 +1324,10 @@ impl AcpAgent for PickleAcpDriver {
                                 && now >= rc
                             {
                                 next_sse_reconnect = None;
-                                if let Ok(s) = client.events().await {
-                                    sse_stream = Some(Box::pin(s) as _);
-                                } else {
-                                    next_sse_reconnect = Some(now + self.config.poll_interval);
+                                match before_cancel(&mut ctx.cancel, client.events()).await {
+                                    Some(Ok(s)) => sse_stream = Some(Box::pin(s) as _),
+                                    Some(Err(_)) => next_sse_reconnect = Some(now + self.config.poll_interval),
+                                    None => break,
                                 }
                             }
 
@@ -1330,7 +1354,7 @@ impl AcpAgent for PickleAcpDriver {
                                         last_seq = new_seq;
                                     }
                                     if got_asst {
-                                        received_any_assistant = true;
+                                        received_final_response = true;
                                         if last_seq > subagent_max_seq {
                                             post_handoff_assistant_received = true;
                                         }
@@ -1345,9 +1369,10 @@ impl AcpAgent for PickleAcpDriver {
                                 }
                             }
 
-                            // Poll history delta while waiting for post-handoff summary or while SSE is disconnected.
+                            // Reconcile incomplete streams and look for post-handoff summaries.
                             let still_active_handoffs = pending_handoffs.values().any(|h| !h.finished);
                             if (sse_stream.is_none()
+                                || !tracker.pending_partials.is_empty()
                                 || (saw_subagent && !still_active_handoffs && !post_handoff_assistant_received))
                                 && now >= next_delta_poll
                             {
@@ -1369,7 +1394,7 @@ impl AcpAgent for PickleAcpDriver {
                                     last_seq = new_seq;
                                 }
                                 if got_asst {
-                                    received_any_assistant = true;
+                                    received_final_response = true;
                                     if saw_subagent && last_seq > subagent_max_seq {
                                         post_handoff_assistant_received = true;
                                     }
@@ -1382,9 +1407,10 @@ impl AcpAgent for PickleAcpDriver {
 
                             let still_active_handoffs = pending_handoffs.values().any(|h| !h.finished);
                             if !still_active_handoffs
+                                && tracker.pending_partials.is_empty()
                                 && let Some(q) = quiet_deadline
                                 && Instant::now() >= q
-                                && received_any_assistant
+                                && received_final_response
                             {
                                 break;
                             }
@@ -1397,16 +1423,10 @@ impl AcpAgent for PickleAcpDriver {
                             let ev = match item {
                                 Some(Ok(ev)) => ev,
                                 None | Some(Err(_)) => {
-                                    // SSE closed or errored. If turn is already settled, exit cleanly;
-                                    // otherwise catch up via delta and reconnect while handoffs/reply finish.
+                                    // Reconcile the persisted response before deciding that a dropped
+                                    // stream is complete. Partial text alone never settles the turn.
                                     sse_stream = None;
                                     let still_active = pending_handoffs.values().any(|h| !h.finished);
-                                    if !still_active
-                                        && received_any_assistant
-                                        && (responder_finished || !saw_subagent)
-                                    {
-                                        break;
-                                    }
                                     let (new_seq, got_asst) = self
                                         .drain_history_delta_once(
                                             &client,
@@ -1423,7 +1443,7 @@ impl AcpAgent for PickleAcpDriver {
                                         last_seq = new_seq;
                                     }
                                     if got_asst {
-                                        received_any_assistant = true;
+                                        received_final_response = true;
                                         if saw_subagent && last_seq > subagent_max_seq {
                                             post_handoff_assistant_received = true;
                                         }
@@ -1431,9 +1451,16 @@ impl AcpAgent for PickleAcpDriver {
                                             quiet_deadline = Some(Instant::now() + self.config.settle_quiet);
                                         }
                                     }
-                                    if !still_active && !saw_subagent && !received_any_assistant {
-                                        // Fall through to poll_history_delta fallback below.
-                                        break;
+                                    if !still_active && tracker.pending_partials.is_empty() {
+                                        if received_final_response
+                                            && (responder_finished || !saw_subagent)
+                                        {
+                                            break;
+                                        }
+                                        if !saw_subagent && !received_final_response {
+                                            // Fall through to poll_history_delta fallback below.
+                                            break;
+                                        }
                                     }
                                     next_sse_reconnect = Some(Instant::now() + self.config.poll_interval);
                                     next_delta_poll = Instant::now() + self.config.poll_interval;
@@ -1469,7 +1496,7 @@ impl AcpAgent for PickleAcpDriver {
                                             );
                                         }
                                     }
-                                    if received_any_assistant
+                                    if received_final_response
                                         && !pending_handoffs.values().any(|h| !h.finished)
                                     {
                                         let q = if saw_subagent && !post_handoff_assistant_received {
@@ -1483,23 +1510,19 @@ impl AcpAgent for PickleAcpDriver {
                                 PickleEvent::Chat(ChatEvent::AssistantPartial { id, text, .. })
                                     if is_primary_character_room =>
                                 {
+                                    if tracker.final_messages.contains(&id) {
+                                        continue;
+                                    }
                                     last_thought_label = None;
+                                    tracker.pending_partials.insert(id.clone());
+                                    quiet_deadline = None;
                                     emit_delta_rendered(
                                         &ctx.handle,
                                         &mut tracker.emitted_by_msg,
-                                        &mut received_any_assistant,
                                         &id,
                                         converter::render_pickle_message_streaming(&text),
                                         true,
                                     );
-                                    if !pending_handoffs.values().any(|h| !h.finished) {
-                                        let q = if saw_subagent && !post_handoff_assistant_received {
-                                            self.config.subagent_settle_quiet
-                                        } else {
-                                            self.config.settle_quiet
-                                        };
-                                        quiet_deadline = Some(Instant::now() + q);
-                                    }
                                 }
                                 PickleEvent::Chat(ChatEvent::Assistant { id, text, seq, .. })
                                     if is_primary_character_room =>
@@ -1509,10 +1532,12 @@ impl AcpAgent for PickleAcpDriver {
                                     for tc_id in activity_tool_calls.drain() {
                                         ctx.handle.update_tool_call(&tc_id, "completed", None);
                                     }
+                                    received_final_response = true;
+                                    tracker.final_messages.insert(id.clone());
+                                    tracker.pending_partials.remove(&id);
                                     emit_delta_rendered(
                                         &ctx.handle,
                                         &mut tracker.emitted_by_msg,
-                                        &mut received_any_assistant,
                                         &id,
                                         converter::render_pickle_message(&text, None),
                                         true,
@@ -1597,7 +1622,6 @@ impl AcpAgent for PickleAcpDriver {
                                     {
                                         self.handle_agent_request(
                                             &client,
-                                            &room_id,
                                             &id,
                                             &req,
                                             &ctx.handle,
@@ -1608,7 +1632,7 @@ impl AcpAgent for PickleAcpDriver {
                                         if *ctx.cancel.borrow() {
                                             break;
                                         }
-                                        received_any_assistant = true;
+                                        received_final_response = true;
                                         if !pending_handoffs.values().any(|h| !h.finished) {
                                             quiet_deadline =
                                                 Some(Instant::now() + self.config.settle_quiet);
@@ -1632,7 +1656,7 @@ impl AcpAgent for PickleAcpDriver {
                                     }
                                     let active = pending_handoffs.values().any(|h| !h.finished);
                                     if !active {
-                                        if !received_any_assistant {
+                                        if !received_final_response || !tracker.pending_partials.is_empty() {
                                             let (new_seq, got_asst) = self
                                                 .drain_history_delta_once(
                                                     &client,
@@ -1651,15 +1675,16 @@ impl AcpAgent for PickleAcpDriver {
                                                 last_seq = new_seq;
                                             }
                                             if got_asst {
-                                                received_any_assistant = true;
+                                                received_final_response = true;
                                             }
                                         }
-                                        if received_any_assistant
+                                        if received_final_response
+                                            && tracker.pending_partials.is_empty()
                                             && (!saw_subagent || post_handoff_assistant_received)
                                         {
                                             break;
                                         }
-                                        if received_any_assistant {
+                                        if received_final_response {
                                             quiet_deadline = Some(
                                                 Instant::now() + self.config.subagent_settle_quiet,
                                             );
@@ -1687,7 +1712,7 @@ impl AcpAgent for PickleAcpDriver {
                                         delta_cursor = delta_cursor.max(new_seq);
                                         last_seq = last_seq.max(new_seq);
                                         if got_asst {
-                                            received_any_assistant = true;
+                                            received_final_response = true;
                                             if saw_subagent && last_seq > subagent_max_seq {
                                                 post_handoff_assistant_received = true;
                                             }
@@ -1718,7 +1743,7 @@ impl AcpAgent for PickleAcpDriver {
                                     delta_cursor = delta_cursor.max(new_seq);
                                     last_seq = last_seq.max(new_seq);
                                     if got_asst {
-                                        received_any_assistant = true;
+                                        received_final_response = true;
                                         if !pending_handoffs.values().any(|h| !h.finished) {
                                             quiet_deadline =
                                                 Some(Instant::now() + self.config.settle_quiet);
@@ -1735,18 +1760,15 @@ impl AcpAgent for PickleAcpDriver {
                 for tc_id in activity_tool_calls.drain() {
                     ctx.handle.update_tool_call(&tc_id, "completed", None);
                 }
-                let final_handoff_status = if *ctx.cancel.borrow() {
-                    "failed"
+                let final_handoff_note = if *ctx.cancel.borrow() {
+                    "Stopped waiting for Pickle to confirm the handoff status."
                 } else {
-                    "completed"
+                    "Pickle did not confirm handoff completion before the turn ended."
                 };
                 for h in pending_handoffs.values_mut() {
                     if !h.finished {
-                        ctx.handle.update_tool_call(
-                            &h.tc_id,
-                            final_handoff_status,
-                            h.last_status_text.as_deref(),
-                        );
+                        ctx.handle
+                            .update_tool_call(&h.tc_id, "failed", Some(final_handoff_note));
                         h.finished = true;
                     }
                 }
@@ -1755,7 +1777,7 @@ impl AcpAgent for PickleAcpDriver {
                 // the turn so any `agent_request` (e.g. otp/login/browser cards) or messages stored
                 // at seqs before an SSE `Assistant` frame are never skipped.
                 if !*ctx.cancel.borrow() && last_seq > delta_cursor {
-                    let (new_seq, got_asst) = self
+                    let (new_seq, _) = self
                         .drain_history_delta_once(
                             &client,
                             &room_id,
@@ -1767,35 +1789,29 @@ impl AcpAgent for PickleAcpDriver {
                         )
                         .await;
                     delta_cursor = delta_cursor.max(new_seq);
-                    last_seq = last_seq.max(new_seq);
-                    if got_asst {
-                        received_any_assistant = true;
-                    }
                 }
 
                 // If SSE closed early before any reply or open request arrived, fall back to history/delta.
-                if !received_any_assistant && !responder_finished && !*ctx.cancel.borrow() {
-                    last_seq = self
+                if !received_final_response && !responder_finished && !*ctx.cancel.borrow() {
+                    delta_cursor = self
                         .poll_history_delta(
                             &client,
                             &room_id,
                             delta_cursor,
                             &mut ctx,
                             &mut tracker,
-                            &mut received_any_assistant,
                             base_deadline.min(Instant::now() + Duration::from_secs(45)),
                         )
                         .await;
                 }
             } else {
-                last_seq = self
+                delta_cursor = self
                     .poll_history_delta(
                         &client,
                         &room_id,
                         last_seq,
                         &mut ctx,
                         &mut tracker,
-                        &mut received_any_assistant,
                         base_deadline.min(Instant::now() + Duration::from_secs(45)),
                     )
                     .await;
@@ -1806,22 +1822,22 @@ impl AcpAgent for PickleAcpDriver {
                 let entry = st
                     .session_last_seq
                     .entry((session_id, room_id.clone()))
-                    .or_insert(last_seq);
-                if last_seq > *entry {
-                    *entry = last_seq;
-                }
-                if let Some(room) = st.rooms.iter_mut().find(|r| r.room_id == room_id)
-                    && last_seq > room.last_seq
-                {
-                    room.last_seq = last_seq;
+                    .or_insert(delta_cursor);
+                *entry = (*entry).max(delta_cursor);
+                if let Some(room) = st.rooms.iter_mut().find(|r| r.room_id == room_id) {
+                    room.last_seq = room.last_seq.max(delta_cursor);
                 }
             }
-            if last_seq > turn_start_seq {
-                let _ = client.mark_read(&room_id, last_seq).await;
+            if delta_cursor > turn_start_seq && !*ctx.cancel.borrow() {
+                let _ = client.mark_read(&room_id, delta_cursor).await;
             }
 
             if *ctx.cancel.borrow() {
                 Ok(StopReason::Cancelled)
+            } else if !tracker.pending_partials.is_empty() {
+                Err(AcpError::internal(
+                    "Pickle timed out before finishing its streamed reply",
+                ))
             } else {
                 Ok(StopReason::EndTurn)
             }
@@ -1829,10 +1845,20 @@ impl AcpAgent for PickleAcpDriver {
     }
 }
 
+async fn before_cancel<T>(
+    cancel: &mut watch::Receiver<bool>,
+    work: impl Future<Output = T>,
+) -> Option<T> {
+    tokio::select! {
+        biased;
+        _ = cancel.wait_for(|cancelled| *cancelled) => None,
+        output = work => Some(output),
+    }
+}
+
 fn emit_delta_rendered(
     handle: &SessionHandle,
     emitted: &mut HashMap<String, String>,
-    received: &mut bool,
     msg_id: &str,
     formatted: String,
     allow_full_reemit: bool,
@@ -1858,7 +1884,6 @@ fn emit_delta_rendered(
         return;
     }
     emitted.insert(msg_id.to_owned(), formatted);
-    *received = true;
 }
 
 fn is_handoff_terminal(state: &str) -> bool {
@@ -1923,7 +1948,11 @@ impl PickleAcpDriver {
                 if h.missing_polls >= 3 {
                     h.finished = true;
                     any_newly_finished = true;
-                    handle.update_tool_call(&h.tc_id, "completed", h.last_status_text.as_deref());
+                    handle.update_tool_call(
+                        &h.tc_id,
+                        "failed",
+                        Some("Pickle could not verify the handoff status."),
+                    );
                 }
                 continue;
             };
@@ -2001,16 +2030,22 @@ impl PickleAcpDriver {
         tracker: &mut TurnTracker,
         emit_subagents_completed: bool,
     ) -> (i64, bool) {
-        let mut emitted_any_assistant = false;
-        for _ in 0..5 {
-            let Ok(delta) = client.get_history_delta(room_id, cursor, Some(100)).await else {
+        let mut found_final_response = false;
+        loop {
+            let previous_cursor = cursor;
+            let Some(Ok(delta)) =
+                before_cancel(cancel, client.get_history_delta(room_id, cursor, Some(100))).await
+            else {
                 break;
             };
             for item in &delta.items {
-                if item.seq > cursor {
-                    cursor = item.seq;
+                if *cancel.borrow() {
+                    return (cursor, found_final_response);
                 }
                 if item.role == "assistant" {
+                    let was_partial = tracker.pending_partials.remove(&item.id);
+                    tracker.final_messages.insert(item.id.clone());
+                    found_final_response = true;
                     let already_seen = tracker.emitted_by_msg.contains_key(&item.id);
                     if let Some(raw) = item.text.as_deref() {
                         let rendered =
@@ -2033,17 +2068,15 @@ impl PickleAcpDriver {
                         emit_delta_rendered(
                             handle,
                             &mut tracker.emitted_by_msg,
-                            &mut emitted_any_assistant,
                             &item.id,
                             formatted,
-                            !already_seen,
+                            !already_seen || was_partial,
                         );
                     }
                     if !tracker.emitted_attachments.contains(&item.id)
                         && converter::emit_history_attachments(item, handle, Some(&item.id)) > 0
                     {
                         tracker.emitted_attachments.insert(item.id.clone());
-                        emitted_any_assistant = true;
                     }
                 } else if item.role == "subagent"
                     && emit_subagents_completed
@@ -2064,7 +2097,6 @@ impl PickleAcpDriver {
                 {
                     self.handle_agent_request(
                         client,
-                        room_id,
                         &item.id,
                         req,
                         handle,
@@ -2072,20 +2104,21 @@ impl PickleAcpDriver {
                         tracker.delegated_from.as_deref(),
                     )
                     .await;
-                    emitted_any_assistant = true;
+                    found_final_response = true;
                     if *cancel.borrow() {
-                        return (cursor, emitted_any_assistant);
+                        return (cursor, found_final_response);
                     }
                 }
+                cursor = cursor.max(item.seq);
             }
             if delta.next_after > cursor {
                 cursor = delta.next_after;
             }
-            if !delta.has_more {
+            if !delta.has_more || cursor <= previous_cursor {
                 break;
             }
         }
-        (cursor, emitted_any_assistant)
+        (cursor, found_final_response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -2096,7 +2129,6 @@ impl PickleAcpDriver {
         mut cursor: i64,
         ctx: &mut PromptContext,
         tracker: &mut TurnTracker,
-        received_any_assistant: &mut bool,
         deadline: Instant,
     ) -> i64 {
         while !*ctx.cancel.borrow() && Instant::now() < deadline {
@@ -2113,7 +2145,6 @@ impl PickleAcpDriver {
                 .await;
             cursor = cursor.max(new_cursor);
             if got_asst {
-                *received_any_assistant = true;
                 break;
             }
             tokio::select! {

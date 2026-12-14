@@ -182,14 +182,33 @@ async fn unauthenticated_session_new_returns_t3_code_auth_required() {
     let mut reader = BufReader::new(client_out).lines();
 
     writer
-        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n")
+        .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1,\"clientCapabilities\":{\"auth\":{\"terminal\":true}}}}\n")
         .await
         .unwrap();
     let init: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
     assert_eq!(init["result"]["protocolVersion"], 1);
     assert_eq!(init["result"]["agentInfo"]["name"], "openpickle-acp");
     assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
-    assert!(init["result"]["authMethods"].as_array().unwrap().len() >= 2);
+    assert!(
+        init["result"]["agentCapabilities"]["sessionCapabilities"]
+            .get("resume")
+            .is_none()
+    );
+    let auth_ids: Vec<_> = init["result"]["authMethods"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|method| method["id"].as_str())
+        .collect();
+    assert_eq!(
+        auth_ids,
+        [
+            "pickle-kakao",
+            "pickle-google",
+            "pickle-sms",
+            "pickle-token"
+        ]
+    );
 
     writer
         .write_all(b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/tmp\"}}\n")
@@ -1117,7 +1136,8 @@ async fn excludes_observer_rooms_and_catches_missed_otp_agent_request_via_delta(
                         "state": "pending",
                         "request": {
                             "kind": "otp",
-                            "service": "AliExpress"
+                            "service": "AliExpress",
+                            "question": "Paste the AliExpress verification code in this chat."
                         }
                     },
                     {
@@ -1216,8 +1236,10 @@ async fn excludes_observer_rooms_and_catches_missed_otp_agent_request_via_delta(
         }
     }
     let combined = texts.join("");
+    assert!(!combined.contains("Paste the AliExpress verification code"));
+    assert!(!combined.contains("reply with the code"));
     assert!(
-        combined.contains("OTP requested (AliExpress)"),
+        combined.contains("Enter the verification code only in the Pickle mobile app. Do not share it in this chat."),
         "expected OTP card to be recovered via delta drain: {combined:?}"
     );
     assert_eq!(
@@ -1345,6 +1367,10 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
                     "read_seq": 50
                 })
                 .to_string(),
+            ),
+            ("GET", "/api/rooms/room-char-1/history/page") => MockReply::json(
+                200,
+                r#"{"v":1,"messages":[{"role":"user","id":"hist-older","text":"Older reservation request","at":0.5,"seq":3}],"reactions":[],"card_states":[],"has_more":false,"next_before":0}"#,
             ),
             ("POST", "/api/rooms/room-char-1/messages") => MockReply::json(
                 200,
@@ -1486,11 +1512,11 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
         ),
         (
             2,
-            json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"room-char-1","cwd":"."}}),
+            json!({"jsonrpc":"2.0","id":2,"method":"session/load","params":{"sessionId":"pickle:room-char-1","cwd":"."}}),
         ),
         (
             3,
-            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"room-char-1","prompt":[{"type":"text","text":"식당 예약해줘"}]}}),
+            json!({"jsonrpc":"2.0","id":3,"method":"session/prompt","params":{"sessionId":"pickle:room-char-1","prompt":[{"type":"text","text":"식당 예약해줘"}]}}),
         ),
     ] {
         writer
@@ -1519,6 +1545,14 @@ async fn converts_rich_cards_attachments_handoff_plan_and_live_phone_transcript(
             .iter()
             .any(|u| u.get("sessionUpdate").and_then(Value::as_str) == Some("session_info_update")),
         "expected session_info_update: {updates:#?}"
+    );
+    let replayed_ids: Vec<_> = updates
+        .iter()
+        .filter_map(|update| update["messageId"].as_str())
+        .collect();
+    assert!(
+        replayed_ids.contains(&"hist-older"),
+        "expected older page replay: {updates:#?}"
     );
     let all_text: String = updates
         .iter()
@@ -1618,7 +1652,10 @@ async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
         ("POST", "/api/rooms/room-char-1/messages") => {
             MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
         }
-        ("POST", "/api/chat/requests/card-1/answer") => MockReply::json(200, r#"{"status":"ok"}"#),
+        // The server records the scoped request but does not confirm it.
+        ("POST", "/api/chat/requests/card-1/answer") => {
+            MockReply::json(409, r#"{"detail":"conflict"}"#)
+        }
         ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => MockReply::json(
             200,
             r#"{"items":[],"next_after":11,"has_more":false,"card_states":[]}"#,
@@ -1677,6 +1714,7 @@ async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
         .unwrap();
 
     let mut saw_delegated_card = false;
+    let mut saw_unconfirmed_notice = false;
     loop {
         let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
         if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
@@ -1700,6 +1738,12 @@ async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
                 .unwrap();
             continue;
         }
+        if msg["params"]["update"]["content"]["text"]
+            .as_str()
+            .is_some_and(|text| text.contains("Could not confirm"))
+        {
+            saw_unconfirmed_notice = true;
+        }
         if msg.get("id") == Some(&json!(2)) {
             assert_eq!(msg["result"]["stopReason"], "end_turn");
             break;
@@ -1707,11 +1751,24 @@ async fn delegated_prompt_strips_prefix_for_pickle_and_marks_card_approval() {
     }
 
     assert!(saw_delegated_card);
+    assert!(saw_unconfirmed_notice);
     let reqs = server.requests.lock().unwrap().clone();
     let send_req = reqs
         .iter()
         .find(|(m, p, _)| m == "POST" && p == "/api/rooms/room-char-1/messages")
         .expect("expected message send");
+    assert_eq!(
+        reqs.iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/rooms/room-char-1/messages")
+            .count(),
+        1
+    );
+    assert_eq!(
+        reqs.iter()
+            .filter(|(m, p, _)| m == "POST" && p == "/api/chat/requests/card-1/answer")
+            .count(),
+        1
+    );
     let send_body: Value = serde_json::from_str(&send_req.2).unwrap();
     assert_eq!(send_body["text"], "결제 진행해줘");
 
@@ -2067,6 +2124,18 @@ async fn close_session_and_logout_clean_up_session_state() {
 
 #[tokio::test]
 async fn sse_assistant_text_followed_by_delta_emits_attachments_without_double_rendering() {
+    reconciles_streamed_attachments(false).await;
+}
+
+#[tokio::test]
+async fn dropped_partial_stream_waits_past_quiet_interval_for_persisted_final() {
+    reconciles_streamed_attachments(true).await;
+}
+
+async fn reconciles_streamed_attachments(drop_after_partial: bool) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let connected = AtomicBool::new(false);
+    let first_poll = std::sync::OnceLock::<std::time::Instant>::new();
     let sse_payload = concat!(
         "event: chat\n",
         "data: {\"v\":1,\"kind\":\"assistant\",\"role\":\"assistant\",\"id\":\"m-att\",\"text\":\"<bubble>가격은 A &amp;amp; B</bubble>\",\"at\":1.0,\"seq\":11,\"channel\":\"chat\",\"parts\":[0],\"prev_seq\":10}\n\n",
@@ -2105,12 +2174,26 @@ async fn sse_assistant_text_followed_by_delta_emits_attachments_without_double_r
 
     let server = MockPickleServer::start(move |method, path, _| match (method, path) {
         ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        ("GET", "/api/events") if drop_after_partial => {
+            if connected.swap(true, Ordering::SeqCst) {
+                MockReply::sse(": reconnected\n\n")
+            } else {
+                MockReply::sse(concat!(
+                    "event: chat\n",
+                    "data: {\"v\":1,\"kind\":\"assistant_partial\",\"role\":\"assistant\",\"id\":\"m-att\",\"text\":\"<bubble>가격은 A\",\"at\":1.0,\"channel\":\"chat\",\"parts\":[0]}\n\n",
+                ))
+            }
+        }
         ("GET", "/api/events") => MockReply::sse(sse_payload),
         ("POST", "/api/rooms/room-char-1/messages") => {
             MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
         }
         ("GET", p) if p.starts_with("/api/rooms/room-char-1/history/delta") => {
-            MockReply::json(200, delta_payload.clone())
+            if drop_after_partial && first_poll.get_or_init(std::time::Instant::now).elapsed() < Duration::from_millis(240) {
+                MockReply::json(200, r#"{"v":1,"items":[],"reactions":[],"card_states":[],"next_after":10,"has_more":false,"head_seq":10,"log_epoch":"e1","projection_version":1,"read_seq":10}"#)
+            } else {
+                MockReply::json(200, delta_payload.clone())
+            }
         }
         ("POST", "/api/rooms/room-char-1/read") => MockReply::json(200, r#"{"status":"ok"}"#),
         _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
@@ -2192,7 +2275,12 @@ async fn sse_assistant_text_followed_by_delta_emits_attachments_without_double_r
         }
     }
 
-    assert_eq!(text_chunks, vec!["가격은 A &amp; B"]);
+    let expected = if drop_after_partial {
+        vec!["가격은 A", " &amp; B"]
+    } else {
+        vec!["가격은 A &amp; B"]
+    };
+    assert_eq!(text_chunks, expected);
     assert_eq!(attachment_names, vec!["receipt.pdf"]);
 
     drop(writer);
@@ -2200,8 +2288,162 @@ async fn sse_assistant_text_followed_by_delta_emits_attachments_without_double_r
     let _ = std::fs::remove_dir_all(store.root());
 }
 
+async fn rpc_result(
+    writer: &mut tokio::io::DuplexStream,
+    reader: &mut tokio::io::Lines<BufReader<tokio::io::DuplexStream>>,
+    id: u64,
+    method: &str,
+    params: Value,
+) -> Value {
+    let request = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+    writer
+        .write_all(format!("{request}\n").as_bytes())
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            let response: Value =
+                serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
+            if response["id"] == id {
+                break response;
+            }
+        }
+    })
+    .await
+    .expect("ACP response")
+}
+
+#[tokio::test]
+async fn switched_session_load_keeps_active_room_but_restart_rejects_opaque_id() {
+    let server = MockPickleServer::start(move |method, path, _| match (method, path) {
+        ("GET", "/api/sync") => {
+            let mut sync: Value = serde_json::from_str(&sync_json()).unwrap();
+            let mut other = sync["rooms"][0].clone();
+            other["room_id"] = json!("room-other");
+            other["kind"] = json!("character_pair");
+            sync["rooms"].as_array_mut().unwrap().push(other);
+            MockReply::json(200, sync.to_string())
+        }
+        ("GET", "/api/rooms/room-other/history") => MockReply::json(200,
+            r#"{"v":1,"messages":[],"reactions":[],"card_states":[],"window_max_seq":0,"head_seq":10,"log_epoch":"e1","projection_version":1,"read_seq":10}"#,
+        ),
+        _ => MockReply::json(404, r#"{"detail":"not_found"}"#),
+    }).await;
+    let store = temp_store();
+    store
+        .save(&AcpSession {
+            login_session_token: "ls_test".into(),
+            access_token: Some(fake_jwt(300)),
+            expires_at: None,
+            user_id: None,
+            device_id: "DEV-1".into(),
+            base_url: Some(server.url.clone()),
+        })
+        .unwrap();
+    let mut switched_id = String::new();
+    for restarted in [false, true] {
+        let driver = Arc::new(PickleAcpDriver::new(test_config(
+            store.clone(),
+            server.url.clone(),
+        )));
+        let (mut writer, server_in) = tokio::io::duplex(65536);
+        let (server_out, client_out) = tokio::io::duplex(65536);
+        let srv = tokio::spawn(serve_io(driver, BufReader::new(server_in), server_out));
+        let mut reader = BufReader::new(client_out).lines();
+        if restarted {
+            let load = rpc_result(
+                &mut writer,
+                &mut reader,
+                1,
+                "session/load",
+                json!({"sessionId": switched_id}),
+            )
+            .await;
+            assert_eq!(load["error"]["code"], error_codes::INVALID_PARAMS);
+            let prompt = rpc_result(&mut writer, &mut reader, 2, "session/prompt", json!({"sessionId": switched_id, "prompt":[{"type":"text","text":"Never post this to the main room"}]})).await;
+            assert_eq!(prompt["error"]["code"], error_codes::INVALID_PARAMS);
+            let listed = rpc_result(
+                &mut writer,
+                &mut reader,
+                3,
+                "session/load",
+                json!({"sessionId":"pickle:room-other"}),
+            )
+            .await;
+            assert_eq!(
+                listed["result"]["configOptions"][0]["currentValue"],
+                "room-other"
+            );
+            let bad_switch = rpc_result(
+                &mut writer,
+                &mut reader,
+                4,
+                "session/set_model",
+                json!({"sessionId":"pickle:room-other","modelId":"room-char-1"}),
+            )
+            .await;
+            assert_eq!(bad_switch["error"]["code"], error_codes::INVALID_PARAMS);
+            let failed_history = rpc_result(
+                &mut writer,
+                &mut reader,
+                5,
+                "session/load",
+                json!({"sessionId":"pickle:room-char-1"}),
+            )
+            .await;
+            assert!(failed_history["error"].is_object());
+        } else {
+            let setup = rpc_result(&mut writer, &mut reader, 1, "session/new", json!({})).await;
+            switched_id = setup["result"]["sessionId"].as_str().unwrap().into();
+            let switch = rpc_result(
+                &mut writer,
+                &mut reader,
+                2,
+                "session/set_model",
+                json!({"sessionId":switched_id,"modelId":"room-other"}),
+            )
+            .await;
+            assert!(switch["error"].is_null());
+            let load = rpc_result(
+                &mut writer,
+                &mut reader,
+                3,
+                "session/load",
+                json!({"sessionId": switched_id}),
+            )
+            .await;
+            assert_eq!(
+                load["result"]["configOptions"][0]["currentValue"],
+                "room-other"
+            );
+        }
+        drop(writer);
+        let _ = srv.await;
+    }
+    assert!(
+        !server
+            .requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(m, p, _)| m == "POST" && p.ends_with("/messages"))
+    );
+    let _ = std::fs::remove_dir_all(store.root());
+}
+
 #[tokio::test]
 async fn session_cancel_unblocks_pending_request_permission_without_deadlock() {
+    cancel_during_permission(false).await;
+}
+
+#[tokio::test]
+async fn session_cancel_during_idle_card_catch_up_never_posts_pending_prompt() {
+    cancel_during_permission(true).await;
+}
+
+async fn cancel_during_permission(during_catch_up: bool) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let syncs = AtomicUsize::new(0);
     let sse_payload = concat!(
         "event: chat\n",
         "data: {\"v\":1,\"kind\":\"agent_request\",\"id\":\"req-block\",\"seq\":11,\"at\":1.0,\"state\":\"pending\",\"request\":{\"kind\":\"choice\",\"question\":\"선택해 주세요\",\"options\":[{\"id\":\"a\",\"label\":\"A\"},{\"id\":\"b\",\"label\":\"B\"}]}}\n\n",
@@ -2210,7 +2452,16 @@ async fn session_cancel_unblocks_pending_request_permission_without_deadlock() {
     );
 
     let server = MockPickleServer::start(move |method, path, _| match (method, path) {
-        ("GET", "/api/sync") => MockReply::json(200, sync_json()),
+        ("GET", "/api/sync") => {
+            let mut sync: Value = serde_json::from_str(&sync_json()).unwrap();
+            if during_catch_up && syncs.fetch_add(1, Ordering::SeqCst) > 0 {
+                sync["rooms"][0]["last_seq"] = json!(11);
+            }
+            MockReply::json(200, sync.to_string())
+        }
+        ("GET", p) if during_catch_up && p.starts_with("/api/rooms/room-char-1/history/delta") => {
+            MockReply::json(200, r#"{"v":1,"items":[{"role":"agent_request","id":"req-block","seq":11,"at":1.0,"state":"pending","request":{"kind":"choice","question":"Choose","options":[{"id":"a","label":"A"},{"id":"b","label":"B"},{"id":"c","label":"C"},{"id":"d","label":"D"},{"id":"e","label":"E"}]}}],"reactions":[],"card_states":[],"next_after":11,"has_more":false,"head_seq":11,"log_epoch":"e1","projection_version":1,"read_seq":10}"#)
+        }
         ("GET", "/api/events") => MockReply::sse(sse_payload),
         ("POST", "/api/rooms/room-char-1/messages") => {
             MockReply::json(200, r#"{"status":"ok","responder":"chat","seq":null}"#)
@@ -2269,6 +2520,9 @@ async fn session_cancel_unblocks_pending_request_permission_without_deadlock() {
     loop {
         let msg: Value = serde_json::from_str(&reader.next_line().await.unwrap().unwrap()).unwrap();
         if msg.get("method").and_then(Value::as_str) == Some("session/request_permission") {
+            if during_catch_up {
+                assert_eq!(msg["params"]["options"].as_array().unwrap().len(), 5);
+            }
             let cancel = json!({
                 "jsonrpc": "2.0",
                 "id": 3,
@@ -2296,6 +2550,18 @@ async fn session_cancel_unblocks_pending_request_permission_without_deadlock() {
     .expect("session/prompt must not deadlock after session/cancel during request_permission");
 
     assert_eq!(prompt_result["result"]["stopReason"], "cancelled");
+    {
+        let reqs = server.requests.lock().unwrap();
+        assert_eq!(
+            reqs.iter()
+                .filter(|(m, p, _)| m == "POST" && p.ends_with("/messages"))
+                .count(),
+            usize::from(!during_catch_up)
+        );
+        if during_catch_up {
+            assert!(!reqs.iter().any(|(_, p, _)| p == "/api/events"));
+        }
+    }
 
     drop(writer);
     let _ = srv.await;
