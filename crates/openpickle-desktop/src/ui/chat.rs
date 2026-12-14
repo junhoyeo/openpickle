@@ -29,7 +29,7 @@ use crate::{
     theme,
     ui::{
         Cancel, Find, HEADER_SOLID, Pictures, Tab, chrome, header_cover, header_task_title, icon,
-        input::{Copy, InputEvent, Paste, SelectAll, TextInput},
+        input::{Copy, InputEvent, Paste, SelectAll, Submit, TextInput},
         rows::{HandoffCards, RowContext, render_row},
         select::SharedSelection,
         tab_bar, tab_header_with_task,
@@ -1292,6 +1292,11 @@ impl Render for ChatView {
             .on_action(cx.listener(|this, _: &Copy, _, cx| this.copy_selection(cx)))
             .on_action(cx.listener(|this, _: &SelectAll, _, cx| this.select_everything(cx)))
             .capture_action(cx.listener(Self::paste))
+            .on_action(cx.listener(|this, _: &Submit, _, cx| {
+                if !this.attachments.is_empty() {
+                    this.send(&this.input.clone(), cx);
+                }
+            }))
             .on_action(cx.listener(|_, _: &Find, _, cx| cx.emit(ChatEvent::Search)))
             .on_action(cx.listener(|this, _: &Cancel, _, cx| this.cancel(cx)))
             .on_drop(cx.listener(|this, dropped: &ExternalPaths, _, cx| {
@@ -2031,6 +2036,27 @@ mod tests {
                     .is_some_and(|notice| notice.contains("cannot be attached"))
             );
         });
+    }
+
+    #[gpui::test]
+    fn enter_sends_a_pasted_image_without_a_caption(cx: &mut TestAppContext) {
+        use std::{cell::RefCell, rc::Rc};
+
+        let (view, cx) = open(cx, &[]);
+        let sent = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let sent = sent.clone();
+            cx.subscribe(&view, move |_, event, _| {
+                if let ChatEvent::Send { text, files, .. } = event {
+                    sent.borrow_mut().push((text.clone(), files.len()));
+                }
+            })
+            .detach();
+        });
+        let png = Image::from_bytes(ImageFormat::Png, vec![0x89, b'P', b'N', b'G', 1, 2, 3, 4]);
+        cx.write_to_clipboard(ClipboardItem::new_image(&png));
+        cx.simulate_keystrokes("secondary-v enter enter");
+        assert_eq!(*sent.borrow(), [(String::new(), 1)]);
     }
 
     #[gpui::test]

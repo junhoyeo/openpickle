@@ -132,6 +132,9 @@ impl TextInput {
     fn submit(&mut self, _: &Submit, _: &mut Window, cx: &mut Context<Self>) {
         if !self.is_empty() {
             cx.emit(InputEvent::Submitted(self.content.trim().to_owned()));
+        } else {
+            // The chat composer can submit attachments without text.
+            cx.propagate();
         }
     }
 
