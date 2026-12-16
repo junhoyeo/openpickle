@@ -358,7 +358,8 @@ export interface ProfileCard {
 
 /** A quoted message part. */
 export interface ReplyTo {
-  target_id: string;
+  /** The server sometimes leaves it out of a stored quote (seen with `kind` set). */
+  target_id?: string;
   part: number;
   text: string;
   role: string;

@@ -548,6 +548,9 @@ impl MessageContext {
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyTo {
+    /// The quoted message's id. The server sometimes leaves it out of a stored quote (seen with
+    /// `kind` set); such a quote reads as an empty id instead of failing the whole history page.
+    #[serde(default)]
     pub target_id: String,
     pub part: i64,
     pub text: String,

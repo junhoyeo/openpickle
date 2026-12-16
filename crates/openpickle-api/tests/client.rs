@@ -464,6 +464,24 @@ async fn send_message_only_includes_reply_to_when_set() {
 }
 
 #[tokio::test]
+async fn history_delta_reads_a_quote_without_a_target() {
+    let server = MockServer::start(|_| {
+        Reply::json(
+            200,
+            r#"{"v":1,"items":[{"role":"user","id":"m1","text":"Sure","at":1.0,"seq":2,"reply_to":{"part":0,"text":"Quoted","role":"assistant","kind":"example"}}],"reactions":[],"card_states":[],"next_after":2,"has_more":false,"head_seq":2,"log_epoch":"e1","projection_version":1,"read_seq":2}"#,
+        )
+    })
+    .await;
+    let pickle = client(&server, Credentials::AccessToken("synthetic-token".into()));
+
+    let delta = pickle.get_history_delta("room", 1, None).await.unwrap();
+
+    let reply = delta.items[0].reply_to.as_ref().unwrap();
+    assert_eq!(reply.target_id, "");
+    assert_eq!(reply.text, "Quoted");
+}
+
+#[tokio::test]
 async fn handoff_reads_progress_with_open_node_kinds_and_encodes_the_name() {
     let server = MockServer::start(|_| {
         Reply::json(
