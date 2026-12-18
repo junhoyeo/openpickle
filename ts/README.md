@@ -147,9 +147,13 @@ methods do not establish the request format for undocumented actions.
 
 `sendMessage()` returns an acknowledgment with the local `client_msg_id`, not the character's
 answer. Read the answer from `events()`. The SDK accepts [Explore offer context](#explore)
-and can send a quoted reply through `replyTo`. That option adds a top-level `reply_to` with `target_id`, `part`, `text`,
-`role`, and optional `kind` and `path`. The outbound format was inferred from stored history;
-quoted replies have not been verified against the live service. The CLI can send text, files, or both:
+and can send a quoted reply through `replyTo`. Its `ReplyTo` type requires `target_id`, `part`,
+`text`, and `role`, with optional `kind` and `path`, and is sent as a top-level `reply_to`.
+In room history, `HistoryItem.reply_to` can be absent or `null`. When present, it is a
+`StoredReplyTo`, which can omit `target_id`. To reuse a stored quote when sending, check that it
+has a `target_id` and set that field explicitly in the outbound object. The outbound format was
+inferred from stored history; quoted replies have not been verified against the live service.
+The CLI can send text, files, or both:
 `pickle send <room> [text] --file <path> [--file <path> ...]`. Use `--` before literal text
 that looks like an option. The CLI does not expose quote, offer, or in-call options.
 

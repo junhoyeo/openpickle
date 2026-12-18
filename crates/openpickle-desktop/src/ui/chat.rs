@@ -829,7 +829,7 @@ impl ChatView {
     }
 
     fn reply_strip(&self, reply: &ReplyTo, cx: &mut Context<Self>) -> impl IntoElement {
-        let quote = quoted_reply(reply);
+        let quote = quoted_reply(&reply.role, &reply.text);
         let label = if reply.role == "user" {
             "Replying to you".into()
         } else {
