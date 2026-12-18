@@ -477,8 +477,13 @@ async fn history_delta_reads_a_quote_without_a_target() {
     let delta = pickle.get_history_delta("room", 1, None).await.unwrap();
 
     let reply = delta.items[0].reply_to.as_ref().unwrap();
-    assert_eq!(reply.target_id, "");
-    assert_eq!(reply.text, "Quoted");
+    assert_eq!(reply.target_id, None);
+    let stored = serde_json::to_value(&delta.items[0]).unwrap();
+    assert_eq!(
+        stored["reply_to"],
+        serde_json::json!({"part": 0, "text": "Quoted", "role": "assistant", "kind": "example"})
+    );
+    assert!(serde_json::from_value::<ReplyTo>(stored["reply_to"].clone()).is_err());
 }
 
 #[tokio::test]

@@ -11,7 +11,7 @@ use std::collections::{BTreeMap, HashSet};
 use openpickle_api::content::{
     Block, Card, CardRow, LinkTarget, RichText, SpanKind, parse_message,
 };
-use openpickle_api::{FileMeta, HandoffScreen, HistoryItem, PhoneCallTranscript, ReplyTo};
+use openpickle_api::{FileMeta, HandoffScreen, HistoryItem, PhoneCallTranscript, StoredReplyTo};
 
 use crate::acp::{PlanEntry, SessionHandle};
 use crate::format::clean_pickle_text;
@@ -356,7 +356,7 @@ fn render_card_markdown(card: &Card, app_references: Option<&BTreeMap<String, St
 }
 
 /// Formats a `reply_to` reference as a concise Markdown blockquote prefix.
-pub fn format_reply_quote(reply: &ReplyTo) -> Option<String> {
+pub fn format_reply_quote(reply: &StoredReplyTo) -> Option<String> {
     let snippet = clean_pickle_text(&reply.text);
     let snippet = snippet.trim();
     if snippet.is_empty() {

@@ -1663,7 +1663,9 @@ impl Shell {
                     &format!("Attachment: {}", file.name()),
                 ))));
         }
-        message.decorations.quote = reply_to.as_deref().map(convert::quoted_reply).map(Arc::new);
+        message.decorations.quote = reply_to
+            .as_ref()
+            .map(|reply| Arc::new(convert::quoted_reply(&reply.role, &reply.text)));
         let first_changed = upsert(&mut self.messages, &mut self.message_seqs, message);
         if let Some(offer) = &offer {
             self.offers_asked.insert(id.clone(), offer.clone());

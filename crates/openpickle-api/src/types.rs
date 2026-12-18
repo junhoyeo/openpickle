@@ -546,12 +546,24 @@ impl MessageContext {
     }
 }
 
+/// The message part targeted by an outgoing reply.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ReplyTo {
-    /// The quoted message's id. The server sometimes leaves it out of a stored quote (seen with
-    /// `kind` set); such a quote reads as an empty id instead of failing the whole history page.
-    #[serde(default)]
     pub target_id: String,
+    pub part: i64,
+    pub text: String,
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub path: Option<String>,
+}
+
+/// A quote from room history. Some quotes contain the text and role but no target ID.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoredReplyTo {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_id: Option<String>,
     pub part: i64,
     pub text: String,
     pub role: String,
@@ -635,7 +647,7 @@ pub struct HistoryItem {
     pub context: Option<MessageContext>,
     /// TypeScript: optional and nullable. A JSON `null` reads as `None` too.
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reply_to: Option<ReplyTo>,
+    pub reply_to: Option<StoredReplyTo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
