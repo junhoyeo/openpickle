@@ -98,14 +98,14 @@ python3 skills/pickle-sessions/scripts/pickle-sessions search "dinner" --since 2
 ## Get it
 
 Download the app from [GitHub Releases](https://github.com/junhoyeo/openpickle/releases).
-For v1.2.0, choose the desktop package for your platform:
+For v1.2.1, choose the desktop package for your platform:
 
 | Platform | File |
 | --- | --- |
-| Apple Silicon Mac | `OpenPickle-1.2.0-arm64.dmg` |
-| Intel Mac | `OpenPickle-1.2.0-x86_64.dmg` |
-| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.2.0-windows-x86_64.zip` |
-| Linux x86-64 | `OpenPickle-1.2.0-linux-x86_64.tar.gz` |
+| Apple Silicon Mac | `OpenPickle-1.2.1-arm64.dmg` |
+| Intel Mac | `OpenPickle-1.2.1-x86_64.dmg` |
+| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.2.1-windows-x86_64.zip` |
+| Linux x86-64 | `OpenPickle-1.2.1-linux-x86_64.tar.gz` |
 
 On Linux, extract the archive and run `./install.sh` from the extracted directory. The
 [Linux guide](crates/openpickle-desktop/linux/README.md) covers Arch and Omarchy.
