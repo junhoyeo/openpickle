@@ -121,6 +121,7 @@ pub struct Shell {
     after_primary: Option<PrimaryAction>,
     room_header: Identity,
     drafts: std::collections::HashMap<String, String>,
+    /// Unconfirmed local sends parked when switching rooms.
     pending: std::collections::HashMap<String, Vec<Message>>,
     notice: Option<SharedString>,
     /// How many messages were typed here, which numbers the ones not confirmed yet.
@@ -409,11 +410,7 @@ impl Shell {
                         self.drafts
                             .insert(self.room_id.clone(), chat.read(cx).draft(cx));
                     }
-                    let pending = self
-                        .messages
-                        .drain(..)
-                        .filter(|message| message.seq > UNCONFIRMED_SEQ)
-                        .collect();
+                    let pending = self.messages.drain(..).filter(is_in_flight).collect();
                     self.pending.insert(self.room_id.clone(), pending);
                     self.messages = self.pending.remove(&room_id).unwrap_or_default();
                     self.search = None;
@@ -981,7 +978,11 @@ impl Shell {
             self.commands.send(Command::WatchArchive(None)).ok();
         }
         match tab {
-            Tab::Chat => {}
+            Tab::Chat => {
+                if self.tab != Tab::Chat {
+                    self.clear_failed_sends(cx);
+                }
+            }
             Tab::Explore => {
                 if self.explore.is_none() {
                     let (identity, pictures) = (self.identity.clone(), self.pictures.clone());
@@ -1684,6 +1685,28 @@ impl Shell {
         }
     }
 
+    fn clear_failed_sends(&mut self, cx: &mut Context<Self>) {
+        let local_start = self
+            .messages
+            .partition_point(|message| message.seq <= UNCONFIRMED_SEQ);
+        let Some(first_failed) = self.messages[local_start..].iter().position(is_failed_send)
+        else {
+            return;
+        };
+        let first_changed = local_start + first_failed;
+        let mut tail = self.messages.split_off(first_changed);
+        tail.retain(|message| {
+            if is_failed_send(message) {
+                self.message_seqs.remove(&message.id);
+                false
+            } else {
+                true
+            }
+        });
+        self.messages.extend(tail);
+        self.refresh_rows(first_changed, cx);
+    }
+
     fn refresh_rows(&mut self, first_changed: usize, cx: &mut Context<Self>) {
         if let Screen::Chat(chat) = &self.screen {
             let now = Local::now();
@@ -1736,22 +1759,27 @@ fn coalesce_upserts(update: &mut Update, queue: &mut UnboundedReceiver<Update>) 
     None
 }
 
-/// Shows another conversation, or the same one read again. Messages that are still on their
-/// way to the server belong to neither yet, so they stay.
+fn is_failed_send(message: &Message) -> bool {
+    message.seq > UNCONFIRMED_SEQ && matches!(message.parts.last(), Some(Part::SendFailure(_)))
+}
+
+fn is_in_flight(message: &Message) -> bool {
+    message.seq > UNCONFIRMED_SEQ && !is_failed_send(message)
+}
+
+/// Shows another conversation, or the same one read again. Keep in-flight sends, but not
+/// the local failure notes from the previous view.
 fn open_conversation(
     messages: &mut Vec<Message>,
     conversation: Vec<Message>,
 ) -> HashMap<String, u64> {
-    let unconfirmed: Vec<Message> = messages
-        .drain(..)
-        .filter(|message| message.seq > UNCONFIRMED_SEQ)
-        .collect();
+    let in_flight: Vec<Message> = messages.drain(..).filter(is_in_flight).collect();
     *messages = conversation;
     let mut seqs: HashMap<_, _> = messages
         .iter()
         .map(|message| (message.id.clone(), message.seq))
         .collect();
-    for message in unconfirmed {
+    for message in in_flight {
         if !seqs.contains_key(&message.id) {
             let _ = upsert(messages, &mut seqs, message);
         }
@@ -1768,7 +1796,10 @@ fn mark_not_sent(messages: &mut [Message], id: &str, reason: &str) -> Option<usi
         .rev()
         .take_while(|(_, message)| message.seq > UNCONFIRMED_SEQ)
         .find(|(_, message)| message.id == id)?;
-    message.parts.push(Part::Task(reason.into()));
+    if is_failed_send(message) {
+        return None;
+    }
+    message.parts.push(Part::SendFailure(reason.into()));
     Some(index)
 }
 
@@ -1939,20 +1970,20 @@ mod tests {
         cx.update(crate::ui::bind_keys);
         let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
         let (updates, received) = futures::channel::mpsc::unbounded();
-        let conversation = Update::Conversation {
+        let conversation = || Update::Conversation {
             room_id: "primary".into(),
             is_character: true,
             can_send: true,
             name: "Pickle".into(),
             avatar: None,
-            messages: vec![message("a", 1)],
+            messages: vec![convert::outgoing("a".into(), "Confirmed", 1, 1.)],
         };
-        updates.unbounded_send(conversation).unwrap();
-        let (shell, cx) =
+        updates.unbounded_send(conversation()).unwrap();
+        let (shell, window_cx) =
             cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
 
-        cx.simulate_input("안녕");
-        cx.simulate_keystrokes("enter");
+        window_cx.simulate_input("안녕");
+        window_cx.simulate_keystrokes("enter");
         // Nothing answers the command, as when the backend is busy. The message shows anyway.
         let (id, text) = std::iter::from_fn(|| sent.try_recv().ok())
             .find_map(|command| match command {
@@ -1961,22 +1992,151 @@ mod tests {
             })
             .expect("the message goes to the backend");
         assert_eq!(text, "안녕");
-        shell.read_with(cx, |shell, _| {
+        shell.read_with(window_cx, |shell, _| {
             let shown = shell.messages.last().unwrap();
             assert_eq!((&shown.id, shown.seq > UNCONFIRMED_SEQ), (&id, true));
             assert_eq!(shown.parts.len(), 1);
         });
 
+        let reason = "Not sent. Pickle answered with status 422";
         let failed = Update::SendFailed {
             room_id: "primary".into(),
             id,
-            reason: "Not sent.".into(),
+            reason: reason.into(),
         };
         updates.unbounded_send(failed).unwrap();
+        window_cx.run_until_parked();
+        shell.read_with(window_cx, |shell, _| {
+            let parts = &shell.messages.last().unwrap().parts;
+            assert_eq!(parts.last(), Some(&Part::SendFailure(reason.into())));
+        });
+
+        // A fresh window reconstructs only the confirmed history supplied at startup.
+        let (commands, _sent) = tokio::sync::mpsc::unbounded_channel();
+        let (updates, received) = futures::channel::mpsc::unbounded();
+        updates.unbounded_send(conversation()).unwrap();
+        let (fresh, fresh_cx) =
+            cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
+        fresh.read_with(fresh_cx, |shell, _| {
+            assert_eq!(
+                shell.messages,
+                [convert::outgoing("a".into(), "Confirmed", 1, 1.)]
+            );
+            assert!(shell.pending.is_empty());
+        });
+    }
+
+    #[gpui::test]
+    fn returning_to_a_room_drops_failed_sends_but_keeps_a_send_in_flight(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (updates, received) = futures::channel::mpsc::unbounded();
+        let reason = "Not sent. Pickle answered with status 422";
+        let confirmed = convert::outgoing("confirmed".into(), reason, 1, 1.);
+        let primary = || Update::Conversation {
+            room_id: "primary".into(),
+            is_character: true,
+            can_send: true,
+            name: "Pickle".into(),
+            avatar: None,
+            messages: vec![confirmed.clone()],
+        };
+        updates.unbounded_send(primary()).unwrap();
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
+        shell.update(cx, |shell, cx| {
+            for text in ["fails while here", "fails while away", "still sending"] {
+                shell.send(text, None, None, Vec::new(), cx);
+            }
+        });
+        let ids: Vec<_> = std::iter::from_fn(|| sent.try_recv().ok())
+            .filter_map(|command| match command {
+                Command::Send { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect();
+        let [first, late, pending] = ids.as_slice() else {
+            panic!("expected three sends");
+        };
+        let fail = |id: &str| Update::SendFailed {
+            room_id: "primary".into(),
+            id: id.into(),
+            reason: reason.into(),
+        };
+        updates.unbounded_send(fail(first)).unwrap();
+        updates
+            .unbounded_send(Update::Conversation {
+                room_id: "peer".into(),
+                is_character: false,
+                can_send: true,
+                name: "Peer".into(),
+                avatar: None,
+                messages: vec![],
+            })
+            .unwrap();
+        updates.unbounded_send(fail(late)).unwrap();
+        cx.run_until_parked();
+        shell.read_with(cx, |shell, _| assert!(shell.messages.is_empty()));
+
+        updates.unbounded_send(primary()).unwrap();
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
-            let parts = &shell.messages.last().unwrap().parts;
-            assert_eq!(parts.last(), Some(&Part::Task("Not sent.".into())));
+            assert_eq!(shell.messages.len(), 2);
+            assert_eq!(shell.messages[0], confirmed);
+            assert_eq!(&shell.messages[1].id, pending);
+            assert!(is_in_flight(&shell.messages[1]));
+            assert!(!shell.message_seqs.contains_key(first));
+            assert!(!shell.message_seqs.contains_key(late));
+        });
+    }
+
+    #[gpui::test]
+    fn a_failed_send_clears_on_returning_to_chat_not_while_chat_is_already_open(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (commands, mut sent) = tokio::sync::mpsc::unbounded_channel();
+        let (updates, received) = futures::channel::mpsc::unbounded();
+        updates
+            .unbounded_send(Update::Conversation {
+                room_id: "primary".into(),
+                is_character: true,
+                can_send: true,
+                name: "Pickle".into(),
+                avatar: None,
+                messages: vec![convert::outgoing("confirmed".into(), "Hello", 1, 1.)],
+            })
+            .unwrap();
+        let (shell, cx) =
+            cx.add_window_view(|window, cx| Shell::new(commands, received, window, cx));
+        shell.update(cx, |shell, cx| {
+            shell.send("failed", None, None, Vec::new(), cx);
+            shell.send("still sending", None, None, Vec::new(), cx);
+        });
+        let id = std::iter::from_fn(|| sent.try_recv().ok())
+            .find_map(|command| match command {
+                Command::Send { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap();
+        updates
+            .unbounded_send(Update::SendFailed {
+                room_id: "primary".into(),
+                id: id.clone(),
+                reason: "Rejected".into(),
+            })
+            .unwrap();
+        cx.run_until_parked();
+        shell.update_in(cx, |shell, window, cx| {
+            shell.open_tab(Tab::Chat, window, cx);
+            assert!(is_failed_send(&shell.messages[1]));
+            shell.open_tab(Tab::Explore, window, cx);
+            shell.open_tab(Tab::Chat, window, cx);
+            assert_eq!(shell.messages.len(), 2);
+            assert_eq!(shell.messages[0].id, "confirmed");
+            assert!(is_in_flight(&shell.messages[1]));
+            assert!(!shell.message_seqs.contains_key(&id));
+            assert_eq!(shell.row_starts.len(), shell.messages.len());
         });
     }
 
@@ -2015,7 +2175,7 @@ mod tests {
             .unwrap();
         cx.run_until_parked();
         shell.read_with(cx, |shell, _| {
-            assert!(matches!(shell.messages[0].parts.as_slice(), [Part::Bubble(body), Part::Task(reason)] if body.text.contains("notes.txt") && &**reason == "Not sent."));
+            assert!(matches!(shell.messages[0].parts.as_slice(), [Part::Bubble(body), Part::SendFailure(reason)] if body.text.contains("notes.txt") && &**reason == "Not sent."));
         });
     }
 
@@ -2429,17 +2589,23 @@ mod tests {
     }
 
     #[test]
-    fn a_message_that_was_not_sent_says_so() {
-        let mut messages = vec![message("a", 1), message("typed", UNCONFIRMED_SEQ + 1)];
-        assert_eq!(
-            mark_not_sent(&mut messages, "typed", "Not sent. Check your connection."),
-            Some(1),
-        );
-        assert_eq!(
-            messages[1].parts,
-            [Part::Task("Not sent. Check your connection.".into())]
-        );
-        assert!(messages[0].parts.is_empty());
+    fn reloading_a_conversation_drops_only_explicitly_failed_sends() {
+        let reason = "Not sent. Check your connection.";
+        let mut confirmed = message("confirmed", 1);
+        confirmed.parts = vec![Part::Task(reason.into())];
+        let pending = convert::outgoing("pending".into(), reason, UNCONFIRMED_SEQ + 2, 2.);
+        let mut messages = vec![
+            confirmed.clone(),
+            message("failed", UNCONFIRMED_SEQ + 1),
+            pending.clone(),
+        ];
+        assert_eq!(mark_not_sent(&mut messages, "failed", reason), Some(1));
+        assert_eq!(messages[1].parts, [Part::SendFailure(reason.into())]);
+
+        let seqs = open_conversation(&mut messages, vec![confirmed.clone()]);
+        assert_eq!(seqs.len(), 2);
+        assert!(!seqs.contains_key("failed"));
+        assert_eq!(messages, [confirmed, pending]);
     }
 
     #[test]
@@ -2991,7 +3157,7 @@ mod tests {
                 .messages
                 .last()
                 .expect("the composer was still writable");
-            assert!(shown.parts.iter().any(|part| matches!(part, Part::Task(_))));
+            assert!(is_failed_send(shown));
         });
     }
 

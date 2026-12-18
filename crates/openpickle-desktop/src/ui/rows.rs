@@ -123,7 +123,7 @@ pub fn render_row(cx: &RowContext) -> AnyElement {
                 Part::PhoneTask { path, .. } => cx.handoff_cards.and_then(|cards| cards.get(path)),
                 _ => None,
             };
-            let is_note = matches!(part, Part::Task(_))
+            let is_note = matches!(part, Part::Task(_) | Part::SendFailure(_))
                 || (matches!(part, Part::PhoneTask { .. }) && card.is_none());
             let surface = shaped(row, matches!(part, Part::Bubble(_)) || is_note);
             let content: AnyElement = match part {
@@ -133,7 +133,7 @@ pub fn render_row(cx: &RowContext) -> AnyElement {
                     None => task_note(surface, title, cx),
                 },
                 Part::Bubble(rich) => bubble(surface, rich, cx).into_any_element(),
-                Part::Task(title) => task_note(surface, title, cx),
+                Part::Task(title) | Part::SendFailure(title) => task_note(surface, title, cx),
                 Part::Files(files) => {
                     let room = cx.content_width
                         * if row.side == Side::Mine {
@@ -724,7 +724,10 @@ fn text(content: &str, spans: &[Span], wrap: Option<Pixels>, cx: &RowContext) ->
     );
 
     let on_accent = cx.row.side == Side::Mine
-        && matches!(cx.row.kind, RowKind::Part(Part::Bubble(_) | Part::Task(_)));
+        && matches!(
+            cx.row.kind,
+            RowKind::Part(Part::Bubble(_) | Part::Task(_) | Part::SendFailure(_))
+        );
     let link_color = theme::color(if on_accent {
         theme::ON_MINE
     } else {
