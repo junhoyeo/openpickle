@@ -3,9 +3,10 @@
 use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, Context, Div, ElementId, FontWeight, HighlightStyle,
-    ImageSource, MouseButton, ObjectFit, Pixels, Render, SharedString, StyledText, UnderlineStyle,
-    Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative, svg,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
+    HighlightStyle, ImageSource, MouseButton, ObjectFit, Pixels, Render, SharedString, StyledText,
+    UnderlineStyle, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    svg,
 };
 use openpickle_api::{HandoffItem, PhoneCallTranscript};
 
@@ -29,7 +30,7 @@ use crate::{
 /// The task or call each handoff card shows, by its handoff path.
 pub type HandoffCards = HashMap<String, HandoffCard>;
 
-pub type DismissFailedHandler = Rc<dyn Fn(&str, &mut App)>;
+pub type DismissFailedHandler = Rc<dyn Fn(&str, &ClickEvent, &mut Window, &mut App)>;
 
 /// Widths from the design column (408 pt of content): bubbles hug their text up to these.
 const THEIRS_MAX: f32 = 394. / 408.;
@@ -605,7 +606,10 @@ fn send_failure_note(
                     SharedString::new(message_id.clone()),
                 ))
                 .debug_selector(|| format!("dismiss-failed-{message_id}"))
+                .tab_index(0)
                 .block_mouse_except_scroll()
+                // Keep pointer dismissal from taking focus away from the composer.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
                 .tooltip(|_, cx| cx.new(|_| DismissFailedTooltip).into())
                 .size(px(24.))
                 .flex_none()
@@ -613,10 +617,13 @@ fn send_failure_note(
                 .items_center()
                 .justify_center()
                 .rounded_full()
+                .border_2()
+                .border_color(gpui::transparent_black())
                 .cursor_pointer()
+                .focus_visible(move |button| button.border_color(theme::color(color)))
                 .hover(move |button| button.bg(theme::alpha(color, 0.12)))
                 .child(super::icon("x", 14., color))
-                .on_click(move |_, _, cx| dismiss(&message_id, cx))
+                .on_click(move |event, window, cx| dismiss(&message_id, event, window, cx))
         }))
         .into_any_element()
 }
