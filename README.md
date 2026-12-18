@@ -98,14 +98,14 @@ python3 skills/pickle-sessions/scripts/pickle-sessions search "dinner" --since 2
 ## Get it
 
 Download the app from [GitHub Releases](https://github.com/junhoyeo/openpickle/releases).
-For v1.2.0, choose the desktop package for your platform:
+For v1.2.1, choose the desktop package for your platform:
 
 | Platform | File |
 | --- | --- |
-| Apple Silicon Mac | `OpenPickle-1.2.0-arm64.dmg` |
-| Intel Mac | `OpenPickle-1.2.0-x86_64.dmg` |
-| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.2.0-windows-x86_64.zip` |
-| Linux x86-64 | `OpenPickle-1.2.0-linux-x86_64.tar.gz` |
+| Apple Silicon Mac | `OpenPickle-1.2.1-arm64.dmg` |
+| Intel Mac | `OpenPickle-1.2.1-x86_64.dmg` |
+| Windows 10 or 11 on an x86-64 PC | `OpenPickle-1.2.1-windows-x86_64.zip` |
+| Linux x86-64 | `OpenPickle-1.2.1-linux-x86_64.tar.gz` |
 
 On Linux, extract the archive and run `./install.sh` from the extracted directory. The
 [Linux guide](crates/openpickle-desktop/linux/README.md) covers Arch and Omarchy.
@@ -116,9 +116,10 @@ sign-in, Korean input or other in-app workflows. The [v1.0.0](https://github.com
 Intel build was launched under Rosetta, not on Intel hardware. The release workflow does not
 build Windows ARM64 or Linux ARM64 packages.
 
-On macOS, drag OpenPickle to Applications. The app is ad hoc signed and is not notarized. On its
-first launch, Control-click OpenPickle in Finder, choose **Open**, then confirm **Open**. If macOS
-still blocks it, use **System Settings > Privacy & Security > Open Anyway**.
+On macOS, drag `OpenPickle.app` to `/Applications`, or to `~/Applications` to install it for
+just your account. Launch the installed copy rather than the one in the disk image. The app is
+ad hoc signed and is not notarized. On first launch, Control-click it in Finder, choose **Open**,
+then confirm **Open**. If macOS still blocks it, use **System Settings > Privacy & Security > Open Anyway**.
 
 On Windows, extract the zip and run `OpenPickle.exe`. The app is not code-signed. If SmartScreen
 blocks it, choose **More info > Run anyway** after verifying that you trust the download.

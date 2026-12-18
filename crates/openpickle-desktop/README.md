@@ -30,6 +30,8 @@ Use keyboard input rather than paste: paste bypasses the IME.
 - **Live updates** over the server's event stream: your message, the character's replies and what
   it is doing appear as they happen.
 - **Sending**: a message shows at once and is replaced by the server's copy when it arrives.
+  If the send fails, click **×** beside the error to dismiss just that message. Leaving and
+  reopening the conversation or restarting the app also clears failed sends. Neither action retries them.
 - **File attachments**: click **+** or drop files into chat. Remove a file from the composer
   before sending, or send the files with or without text. Supported formats are JPEG, PNG,
   HEIC, GIF, WebP, PDF, plain text, Markdown, CSV, Word, Excel and PowerPoint. Video and

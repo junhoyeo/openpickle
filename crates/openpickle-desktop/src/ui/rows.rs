@@ -1,11 +1,12 @@
 //! Draws one row of the message list: a bubble, a card, a timestamp.
 
-use std::{cell::Cell, collections::HashMap, ops::Range, time::Duration};
+use std::{cell::Cell, collections::HashMap, ops::Range, rc::Rc, sync::Arc, time::Duration};
 
 use gpui::{
-    Animation, AnimationExt, AnyElement, Div, FontWeight, HighlightStyle, ImageSource, MouseButton,
-    ObjectFit, Pixels, SharedString, StyledText, UnderlineStyle, Window, div, img,
-    linear_color_stop, linear_gradient, prelude::*, px, relative, svg,
+    Animation, AnimationExt, AnyElement, App, ClickEvent, Context, Div, ElementId, FontWeight,
+    HighlightStyle, ImageSource, MouseButton, ObjectFit, Pixels, Render, SharedString, StyledText,
+    UnderlineStyle, Window, div, img, linear_color_stop, linear_gradient, prelude::*, px, relative,
+    svg,
 };
 use openpickle_api::{HandoffItem, PhoneCallTranscript};
 
@@ -29,6 +30,8 @@ use crate::{
 /// The task or call each handoff card shows, by its handoff path.
 pub type HandoffCards = HashMap<String, HandoffCard>;
 
+pub type DismissFailedHandler = Rc<dyn Fn(&str, &ClickEvent, &mut Window, &mut App)>;
+
 /// Widths from the design column (408 pt of content): bubbles hug their text up to these.
 const THEIRS_MAX: f32 = 394. / 408.;
 const MINE_MAX: f32 = 304. / 408.;
@@ -44,6 +47,8 @@ pub struct RowContext<'a> {
     pub content_width: Pixels,
     pub selection: &'a SharedSelection,
     pub on_link: LinkHandler,
+    /// The action on a failed send, if the row is in the chat view.
+    pub on_dismiss_failed: Option<DismissFailedHandler>,
     /// The pictures on disk, for the files a message carries.
     pub pictures: &'a Pictures,
     /// Whether the row belongs to the message a search result has just opened.
@@ -74,6 +79,7 @@ impl<'a> RowContext<'a> {
             content_width,
             selection,
             on_link,
+            on_dismiss_failed: None,
             pictures,
             marked: false,
             handoff_cards: None,
@@ -123,7 +129,7 @@ pub fn render_row(cx: &RowContext) -> AnyElement {
                 Part::PhoneTask { path, .. } => cx.handoff_cards.and_then(|cards| cards.get(path)),
                 _ => None,
             };
-            let is_note = matches!(part, Part::Task(_))
+            let is_note = matches!(part, Part::Task(_) | Part::SendFailure { .. })
                 || (matches!(part, Part::PhoneTask { .. }) && card.is_none());
             let surface = shaped(row, matches!(part, Part::Bubble(_)) || is_note);
             let content: AnyElement = match part {
@@ -134,6 +140,9 @@ pub fn render_row(cx: &RowContext) -> AnyElement {
                 },
                 Part::Bubble(rich) => bubble(surface, rich, cx).into_any_element(),
                 Part::Task(title) => task_note(surface, title, cx),
+                Part::SendFailure { message_id, reason } => {
+                    send_failure_note(surface, message_id, reason, cx)
+                }
                 Part::Files(files) => {
                     let room = cx.content_width
                         * if row.side == Side::Mine {
@@ -569,6 +578,73 @@ fn task_note(surface: Div, title: &str, cx: &RowContext) -> AnyElement {
         .into_any_element()
 }
 
+fn send_failure_note(
+    surface: Div,
+    message_id: &Arc<str>,
+    reason: &str,
+    cx: &RowContext,
+) -> AnyElement {
+    let color = if cx.row.side == Side::Mine {
+        theme::ON_MINE
+    } else {
+        theme::TEXT
+    };
+    surface
+        .pl(px(14.))
+        .pr(px(8.))
+        .py(px(8.))
+        .max_w(relative(THEIRS_MAX))
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .child(div().min_w_0().child(plain(reason, cx)))
+        .children(cx.on_dismiss_failed.clone().map(|dismiss| {
+            let message_id = message_id.clone();
+            div()
+                .id((
+                    ElementId::from("dismiss-failed"),
+                    SharedString::new(message_id.clone()),
+                ))
+                .debug_selector(|| format!("dismiss-failed-{message_id}"))
+                .tab_index(0)
+                .block_mouse_except_scroll()
+                // Keep pointer dismissal from taking focus away from the composer.
+                .capture_any_mouse_down(|_, window, _| window.prevent_default())
+                .tooltip(|_, cx| cx.new(|_| DismissFailedTooltip).into())
+                .size(px(24.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_full()
+                .border_2()
+                .border_color(gpui::transparent_black())
+                .cursor_pointer()
+                .focus_visible(move |button| button.border_color(theme::color(color)))
+                .hover(move |button| button.bg(theme::alpha(color, 0.12)))
+                .child(super::icon("x", 14., color))
+                .on_click(move |event, window, cx| dismiss(&message_id, event, window, cx))
+        }))
+        .into_any_element()
+}
+
+struct DismissFailedTooltip;
+
+impl Render for DismissFailedTooltip {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div()
+            .px(px(8.))
+            .py(px(4.))
+            .rounded(px(6.))
+            .bg(theme::color(theme::CHROME))
+            .border_1()
+            .border_color(theme::color(theme::HAIRLINE))
+            .text_size(theme::SMALL)
+            .text_color(theme::color(theme::TEXT))
+            .child("Dismiss failed message")
+    }
+}
+
 /// A call Pickle placed: its name, the other side and how long it lasted, over the end of its
 /// transcript.
 fn phone_card(surface: Div, call: &PhoneCallTranscript, path: &str, cx: &RowContext) -> AnyElement {
@@ -724,7 +800,10 @@ fn text(content: &str, spans: &[Span], wrap: Option<Pixels>, cx: &RowContext) ->
     );
 
     let on_accent = cx.row.side == Side::Mine
-        && matches!(cx.row.kind, RowKind::Part(Part::Bubble(_) | Part::Task(_)));
+        && matches!(
+            cx.row.kind,
+            RowKind::Part(Part::Bubble(_) | Part::Task(_) | Part::SendFailure { .. })
+        );
     let link_color = theme::color(if on_accent {
         theme::ON_MINE
     } else {

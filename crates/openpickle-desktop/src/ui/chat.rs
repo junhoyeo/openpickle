@@ -5,6 +5,7 @@ use std::{
     io::Read,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -12,9 +13,10 @@ use std::{
 use chrono::{DateTime, Local};
 use gpui::{
     App, ClipboardEntry, ClipboardItem, Context, Entity, EventEmitter, ExternalPaths, FocusHandle,
-    Focusable, Image, ImageFormat, ImageSource, ListAlignment, ListOffset, ListState, MouseButton,
-    MouseDownEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point, SharedString,
-    Subscription, Task, Window, anchored, deferred, div, img, list, point, prelude::*, px,
+    Focusable, Image, ImageFormat, ImageSource, ListAlignment, ListOffset, ListState, Modifiers,
+    MouseButton, MouseDownEvent, MouseUpEvent, ObjectFit, PathPromptOptions, Pixels, Point,
+    SharedString, Subscription, Task, Window, anchored, deferred, div, img, list, point,
+    prelude::*, px,
 };
 
 use openpickle_api::{
@@ -30,7 +32,7 @@ use crate::{
     ui::{
         Cancel, Find, HEADER_SOLID, Pictures, Tab, chrome, header_cover, header_task_title, icon,
         input::{Copy, InputEvent, Paste, SelectAll, Submit, TextInput},
-        rows::{HandoffCards, RowContext, render_row},
+        rows::{DismissFailedHandler, HandoffCards, RowContext, render_row},
         select::SharedSelection,
         tab_bar, tab_header_with_task,
     },
@@ -52,6 +54,8 @@ pub enum ChatEvent {
         reply_to: Option<Arc<ReplyTo>>,
         files: Vec<AttachmentFile>,
     },
+    /// The user dismissed a failed outgoing message by its local ID.
+    DismissFailed(String),
     /// The user asked for the search screen.
     Search,
     /// The header's menu button was pressed.
@@ -132,6 +136,8 @@ impl EventEmitter<ChatEvent> for ChatView {}
 impl ChatView {
     pub fn new(pictures: Entity<Pictures>, cx: &mut Context<Self>) -> Self {
         let input = cx.new(|cx| TextInput::new("Ask Pickle", cx));
+        // Tab can leave the composer for a failed message and come back to it.
+        input.focus_handle(cx).tab_stop(true);
         let mut subscriptions = vec![cx.subscribe(&input, |this, input, event, cx| match event {
             InputEvent::Submitted(_) => this.send(&input, cx),
             // The send button appears and disappears with the text.
@@ -1216,9 +1222,21 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_drag(window);
         let owner = cx.entity().downgrade();
-        let on_link: super::select::LinkHandler = std::rc::Rc::new(move |target, _, cx| {
+        let on_link: super::select::LinkHandler = Rc::new(move |target, _, cx| {
             owner
                 .update(cx, |_, cx| cx.emit(ChatEvent::Link(target.to_owned())))
+                .ok();
+        });
+        let owner = cx.entity().downgrade();
+        let on_dismiss_failed: DismissFailedHandler = Rc::new(move |id, event, window, cx| {
+            owner
+                .update(cx, |this, cx| {
+                    // The focused row is about to disappear. Keep keyboard focus in chat.
+                    if event.is_keyboard() {
+                        window.focus(&this.focus_handle(cx), cx);
+                    }
+                    cx.emit(ChatEvent::DismissFailed(id.to_owned()));
+                })
                 .ok();
         });
         let (top_padding, bottom_padding) = list_padding(self.strips());
@@ -1244,6 +1262,7 @@ impl Render for ChatView {
                     .as_ref()
                     .is_some_and(|found| found.contains(&index));
                 row.handoff_cards = Some(&this.handoff_cards);
+                row.on_dismiss_failed = Some(on_dismiss_failed.clone());
                 row.avatar = this.avatar.clone();
                 render_row(&row)
             }),
@@ -1284,6 +1303,19 @@ impl Render for ChatView {
             .relative()
             .track_focus(&self.room_focus)
             .key_context("Chat")
+            .on_key_down(|event, window, cx| {
+                if event.keystroke.key == "tab" {
+                    let previous_focus = window.focused(cx);
+                    match event.keystroke.modifiers {
+                        mods if mods == Modifiers::none() => window.focus_next(cx),
+                        mods if mods == Modifiers::shift() => window.focus_prev(cx),
+                        _ => return,
+                    }
+                    if window.focused(cx) != previous_focus {
+                        cx.stop_propagation();
+                    }
+                }
+            })
             .bg(theme::color(theme::PAGE))
             .text_color(theme::color(theme::TEXT))
             .font_family(theme::FONT)
@@ -1341,8 +1373,8 @@ mod tests {
     use std::sync::Arc;
 
     use gpui::{
-        Modifiers, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase, VisualTestContext,
-        size,
+        KeyUpEvent, Keystroke, ScrollDelta, ScrollWheelEvent, TestAppContext, TouchPhase,
+        VisualTestContext, size,
     };
 
     use super::*;
@@ -1388,6 +1420,157 @@ mod tests {
 
     fn copied(cx: &VisualTestContext) -> Option<String> {
         cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    fn failed_send_rows() -> Vec<Row> {
+        ["first", "second"]
+            .into_iter()
+            .map(|id| Row {
+                kind: RowKind::Part(Part::SendFailure {
+                    message_id: id.into(),
+                    reason: "Not sent. Pickle answered with status 422".into(),
+                }),
+                side: Side::Mine,
+                joined_above: false,
+                joined_below: false,
+                decorations: Default::default(),
+            })
+            .collect()
+    }
+
+    #[gpui::test]
+    fn a_failure_cross_dismisses_only_the_clicked_message(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        let (view, cx) = open(cx, &[]);
+        let dismissed = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&view, move |_, event, _| {
+                if let ChatEvent::DismissFailed(id) = event {
+                    dismissed.borrow_mut().push(id.clone());
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |view, cx| {
+            view.set_rows(failed_send_rows(), cx);
+            view.selection.borrow_mut().select_all(&view.rows);
+        });
+        cx.run_until_parked();
+
+        let cross = cx.debug_bounds("dismiss-failed-second").unwrap().center();
+        cx.simulate_mouse_down(cross, MouseButton::Left, Modifiers::none());
+        assert!(dismissed.borrow().is_empty());
+        assert!(view.read_with(cx, |view, _| !view.selection.borrow().is_empty()));
+        cx.simulate_mouse_up(cross, MouseButton::Left, Modifiers::none());
+        assert_eq!(*dismissed.borrow(), ["second"]);
+        assert!(cx.update(|window, cx| view.read(cx).focus_handle(cx).is_focused(window)));
+    }
+
+    #[gpui::test]
+    fn keyboard_dismisses_the_second_failed_send_without_submitting_the_composer(
+        cx: &mut TestAppContext,
+    ) {
+        use std::cell::RefCell;
+
+        let (view, cx) = open(cx, &[]);
+        view.update(cx, |view, cx| view.set_rows(failed_send_rows(), cx));
+        let dismissed = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&view, move |_, event, _| match event {
+                ChatEvent::DismissFailed(id) => dismissed.borrow_mut().push(id.clone()),
+                ChatEvent::Send { .. } => panic!("dismissal submitted the chat draft"),
+                _ => {}
+            })
+            .detach();
+        });
+        cx.simulate_input("keep this draft");
+
+        let composer_is_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| view.read(cx).focus_handle(cx).is_focused(window))
+        };
+        assert!(composer_is_focused(cx));
+        cx.simulate_keystrokes("tab shift-tab");
+        assert!(composer_is_focused(cx));
+        cx.simulate_keystrokes("tab tab");
+        assert!(!composer_is_focused(cx));
+        assert!(dismissed.borrow().is_empty());
+
+        cx.simulate_keystrokes("enter");
+        assert!(dismissed.borrow().is_empty());
+        // GPUI's built-in keyboard click is fired on key-up; simulate_keystrokes only sends down.
+        cx.simulate_event(KeyUpEvent {
+            keystroke: Keystroke::parse("enter").unwrap(),
+        });
+        assert_eq!(*dismissed.borrow(), ["second"]);
+        assert!(composer_is_focused(cx));
+        assert_eq!(
+            view.read_with(cx, |view, cx| view.draft(cx)),
+            "keep this draft"
+        );
+    }
+
+    #[gpui::test]
+    fn tab_reaches_the_outer_view_when_chat_does_not_move_focus(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        struct OuterView {
+            chat: Entity<ChatView>,
+            received_tabs: Rc<RefCell<Vec<Modifiers>>>,
+        }
+
+        impl Render for OuterView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let received_tabs = self.received_tabs.clone();
+                div()
+                    .size_full()
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "tab" {
+                            received_tabs.borrow_mut().push(event.keystroke.modifiers);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(self.chat.clone())
+            }
+        }
+
+        cx.update(crate::ui::bind_keys);
+        let received_tabs = Rc::new(RefCell::new(Vec::new()));
+        let (outer, cx) = cx.add_window_view(|window, cx| {
+            let pictures = cx.new(|_| Pictures::default());
+            let chat = cx.new(|cx| ChatView::new(pictures, cx));
+            window.focus(&chat.focus_handle(cx), cx);
+            window.activate_window();
+            OuterView {
+                chat,
+                received_tabs: received_tabs.clone(),
+            }
+        });
+        cx.simulate_resize(size(WIDTH, HEIGHT));
+        let chat = outer.read_with(cx, |outer, _| outer.chat.clone());
+        let composer_is_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| chat.focus_handle(cx).is_focused(window))
+        };
+
+        cx.simulate_keystrokes("tab shift-tab");
+        assert!(composer_is_focused(cx));
+        assert_eq!(
+            *received_tabs.borrow(),
+            [Modifiers::none(), Modifiers::shift()]
+        );
+
+        chat.update(cx, |chat, cx| chat.set_rows(failed_send_rows(), cx));
+        cx.simulate_keystrokes("ctrl-tab");
+        assert!(composer_is_focused(cx));
+        assert_eq!(
+            *received_tabs.borrow(),
+            [Modifiers::none(), Modifiers::shift(), Modifiers::control()]
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(!composer_is_focused(cx));
+        assert_eq!(received_tabs.borrow().len(), 3);
     }
 
     #[gpui::test]
