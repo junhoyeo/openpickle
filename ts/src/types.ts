@@ -356,16 +356,18 @@ export interface ProfileCard {
   character_avatar_url: string;
 }
 
-/** A quoted message part. */
+/** A quoted message part sent with `sendMessage`. */
 export interface ReplyTo {
-  /** The server sometimes leaves it out of a stored quote (seen with `kind` set). */
-  target_id?: string;
+  target_id: string;
   part: number;
   text: string;
   role: string;
   kind?: string;
   path?: string;
 }
+
+/** A quote read from history, where the server can omit `target_id`. */
+export type StoredReplyTo = Omit<ReplyTo, "target_id"> & { target_id?: string };
 
 /** A stored room message. Optional fields appear only on some messages. */
 export interface HistoryItem {
@@ -394,7 +396,7 @@ export interface HistoryItem {
   };
   state?: Open<"pending">;
   context?: { kind: Open<"offer" | "button">; id: string; quote?: string; button_index?: number };
-  reply_to?: ReplyTo | null;
+  reply_to?: StoredReplyTo | null;
   path?: string;
   title?: string;
   /** Attachment paths (`attachments/<date>/<file>`). */
