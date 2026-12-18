@@ -1,9 +1,9 @@
-import { expect, test } from "bun:test";
+import { expect, expectTypeOf, test } from "bun:test";
 import { mkdir, mkdtemp, rm, rmdir, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { PickleApiError, PickleClient, decodeAccessToken } from "../src/client.ts";
+import { PickleApiError, PickleClient, decodeAccessToken } from "../src/index.ts";
 import type {
   ExploreSectionsScreen,
   HandoffScreen,
@@ -11,7 +11,9 @@ import type {
   MessageSearchScreen,
   Offer,
   PhoneCallTranscript,
-} from "../src/types.ts";
+  ReplyTo,
+  StoredReplyTo,
+} from "../src/index.ts";
 
 function recorder(status: number, body: string) {
   const calls: { url: string; init: RequestInit }[] = [];
@@ -405,6 +407,32 @@ test("sendMessage sends context and reply_to only when provided", async () => {
       context: { id: "button-1", kind: "button", quote: "Option A", button_index: 0 },
     },
   ]);
+});
+
+test("getHistoryPage reads a stored quote without a target ID", async () => {
+  const quote = {
+    part: 0,
+    text: "See this",
+    role: "assistant",
+    kind: "image",
+    path: "attachments/example.png",
+  } satisfies StoredReplyTo;
+  type SendOptions = NonNullable<Parameters<PickleClient["sendMessage"]>[2]>;
+  expectTypeOf(quote).not.toExtend<ReplyTo>();
+  expectTypeOf(quote).not.toExtend<SendOptions["replyTo"]>();
+
+  const body: HistoryPage = {
+    v: 1,
+    messages: [{ role: "user", id: "m-7", text: "Thanks", at: 1700000000, seq: 7, reply_to: quote }],
+    reactions: [],
+    card_states: [],
+    has_more: false,
+    next_before: 7,
+  };
+  const { fetch } = recorder(200, JSON.stringify(body));
+  const pickle = new PickleClient({ accessToken: "t", fetch });
+  const page = await pickle.getHistoryPage("room-1", { beforeSeq: 8 });
+  expect(page.messages[0]?.reply_to).toEqual(quote);
 });
 
 test("getHistoryPage asks for messages before a sequence number, limit first", async () => {

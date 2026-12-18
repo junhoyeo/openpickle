@@ -8,7 +8,7 @@ use std::{
 use chrono::{DateTime, Utc};
 use openpickle_api::{
     CardState, ExploreSectionsScreen, FileMeta, FriendRequest, HistoryItem, InviteMember,
-    MessageSearchItem, Reaction, ReplyTo, SocialSnapshot, UserSummary,
+    MessageSearchItem, Reaction, SocialSnapshot, UserSummary,
 };
 use unicode_segmentation::UnicodeSegmentation;
 
@@ -455,7 +455,7 @@ pub(crate) fn message_with_reactions<'a>(
             quote: item
                 .reply_to
                 .as_ref()
-                .map(|reply| Arc::new(quoted_reply(reply))),
+                .map(|reply| Arc::new(quoted_reply(&reply.role, &reply.text))),
             reactions: reaction_badges(item, reactions),
         },
     }
@@ -489,15 +489,14 @@ fn without_file_notes<'a>(text: &'a str, item: &HistoryItem) -> &'a str {
     body
 }
 
-pub(crate) fn quoted_reply(reply: &ReplyTo) -> Quote {
+pub(crate) fn quoted_reply(role: &str, text: &str) -> Quote {
     const SNIPPET_GRAPHEMES: usize = 120;
-    let author = match reply.role.as_str() {
+    let author = match role {
         "user" => Some("User"),
         "assistant" | "agent_request" => Some("Pickle"),
         _ => None,
     };
-    let mut snippet = reply
-        .text
+    let mut snippet = text
         .split(|c: char| c.is_whitespace() || c.is_control())
         .filter(|word| !word.is_empty())
         .collect::<Vec<_>>()
@@ -1176,15 +1175,7 @@ mod tests {
 
     #[test]
     fn quote_snippets_keep_whole_graphemes_and_do_not_guess_an_unknown_author() {
-        let reply = ReplyTo {
-            target_id: "target".into(),
-            part: 0,
-            text: "👩🏽‍💻".repeat(130),
-            role: "future-role".into(),
-            kind: None,
-            path: None,
-        };
-        let quote = quoted_reply(&reply);
+        let quote = quoted_reply("future-role", &"👩🏽‍💻".repeat(130));
         assert_eq!(quote.author, None);
         assert_eq!(quote.snippet, format!("{}…", "👩🏽‍💻".repeat(120)));
     }

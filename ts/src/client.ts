@@ -333,7 +333,8 @@ export class PickleClient {
    * `POST /api/rooms/{room}/messages`. The reply arrives on `events()`: `chat` events carry
    * `client_msg_id` as the message `id` and as the `target_id` of reactions to it. The app sends
    * `context` when the message comes from an Explore offer, with the offer's `cta_label` as text.
-   * `replyTo` sends a `reply_to` field inferred from stored history, not a captured send.
+   * `replyTo` requires a `target_id`, even though a stored history quote may omit it.
+   * The outbound `reply_to` format was inferred from history, not a captured send.
    */
   async sendMessage(
     roomId: string,
