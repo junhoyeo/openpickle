@@ -2022,7 +2022,7 @@ mod tests {
                 shell.messages,
                 [convert::outgoing("a".into(), "Confirmed", 1, 1.)]
             );
-            assert!(shell.pending.is_empty());
+            assert!(shell.pending.values().all(Vec::is_empty));
         });
     }
 
