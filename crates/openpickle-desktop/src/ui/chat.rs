@@ -1305,12 +1305,15 @@ impl Render for ChatView {
             .key_context("Chat")
             .on_key_down(|event, window, cx| {
                 if event.keystroke.key == "tab" {
+                    let previous_focus = window.focused(cx);
                     match event.keystroke.modifiers {
                         mods if mods == Modifiers::none() => window.focus_next(cx),
                         mods if mods == Modifiers::shift() => window.focus_prev(cx),
                         _ => return,
                     }
-                    cx.stop_propagation();
+                    if window.focused(cx) != previous_focus {
+                        cx.stop_propagation();
+                    }
                 }
             })
             .bg(theme::color(theme::PAGE))
@@ -1507,6 +1510,67 @@ mod tests {
             view.read_with(cx, |view, cx| view.draft(cx)),
             "keep this draft"
         );
+    }
+
+    #[gpui::test]
+    fn tab_reaches_the_outer_view_when_chat_does_not_move_focus(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        struct OuterView {
+            chat: Entity<ChatView>,
+            received_tabs: Rc<RefCell<Vec<Modifiers>>>,
+        }
+
+        impl Render for OuterView {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let received_tabs = self.received_tabs.clone();
+                div()
+                    .size_full()
+                    .on_key_down(move |event, _, cx| {
+                        if event.keystroke.key == "tab" {
+                            received_tabs.borrow_mut().push(event.keystroke.modifiers);
+                            cx.stop_propagation();
+                        }
+                    })
+                    .child(self.chat.clone())
+            }
+        }
+
+        cx.update(crate::ui::bind_keys);
+        let received_tabs = Rc::new(RefCell::new(Vec::new()));
+        let (outer, cx) = cx.add_window_view(|window, cx| {
+            let pictures = cx.new(|_| Pictures::default());
+            let chat = cx.new(|cx| ChatView::new(pictures, cx));
+            window.focus(&chat.focus_handle(cx), cx);
+            window.activate_window();
+            OuterView {
+                chat,
+                received_tabs: received_tabs.clone(),
+            }
+        });
+        cx.simulate_resize(size(WIDTH, HEIGHT));
+        let chat = outer.read_with(cx, |outer, _| outer.chat.clone());
+        let composer_is_focused = |cx: &mut VisualTestContext| {
+            cx.update(|window, cx| chat.focus_handle(cx).is_focused(window))
+        };
+
+        cx.simulate_keystrokes("tab shift-tab");
+        assert!(composer_is_focused(cx));
+        assert_eq!(
+            *received_tabs.borrow(),
+            [Modifiers::none(), Modifiers::shift()]
+        );
+
+        chat.update(cx, |chat, cx| chat.set_rows(failed_send_rows(), cx));
+        cx.simulate_keystrokes("ctrl-tab");
+        assert!(composer_is_focused(cx));
+        assert_eq!(
+            *received_tabs.borrow(),
+            [Modifiers::none(), Modifiers::shift(), Modifiers::control()]
+        );
+        cx.simulate_keystrokes("tab");
+        assert!(!composer_is_focused(cx));
+        assert_eq!(received_tabs.borrow().len(), 3);
     }
 
     #[gpui::test]
