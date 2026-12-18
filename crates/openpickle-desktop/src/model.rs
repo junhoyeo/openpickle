@@ -233,7 +233,10 @@ pub enum Part {
     /// A task the character started (a phone call, a purchase).
     Task(Arc<str>),
     /// A local send failed. This note is never part of server history.
-    SendFailure(Arc<str>),
+    SendFailure {
+        message_id: Arc<str>,
+        reason: Arc<str>,
+    },
     /// A task the character handed off. It is drawn as the note of a started task, and as a
     /// phone card once the handoff list is known to have a call for it.
     PhoneTask {
@@ -293,7 +296,9 @@ impl Row {
             RowKind::Time(text) => vec![text.as_str()],
             RowKind::Activity(_) => Vec::new(),
             RowKind::Part(Part::Bubble(text)) => vec![&text.text],
-            RowKind::Part(Part::Task(title) | Part::SendFailure(title)) => vec![&**title],
+            RowKind::Part(Part::Task(title) | Part::SendFailure { reason: title, .. }) => {
+                vec![&**title]
+            }
             RowKind::Part(Part::PhoneTask { title, .. }) => vec![&**title],
             RowKind::Part(Part::Card(card)) => {
                 let mut texts: Vec<&str> = card
@@ -345,11 +350,10 @@ impl Row {
                 (Part::Bubble(a), Part::Bubble(b)) => Arc::ptr_eq(a, b),
                 (Part::Card(a), Part::Card(b)) => Arc::ptr_eq(a, b),
                 (Part::Request(a), Part::Request(b)) => Arc::ptr_eq(a, b),
-                (Part::Task(a), Part::Task(b)) | (Part::SendFailure(a), Part::SendFailure(b)) => {
-                    Arc::ptr_eq(a, b)
-                }
+                (Part::Task(a), Part::Task(b)) => Arc::ptr_eq(a, b),
                 (Part::Files(a), Part::Files(b)) => Arc::ptr_eq(a, b),
                 (Part::RoomLink { .. }, Part::RoomLink { .. })
+                | (Part::SendFailure { .. }, Part::SendFailure { .. })
                 | (Part::PhoneTask { .. }, Part::PhoneTask { .. }) => a == b,
                 _ => false,
             },

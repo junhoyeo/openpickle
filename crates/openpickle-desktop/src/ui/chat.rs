@@ -5,6 +5,7 @@ use std::{
     io::Read,
     ops::Range,
     path::PathBuf,
+    rc::Rc,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -30,7 +31,7 @@ use crate::{
     ui::{
         Cancel, Find, HEADER_SOLID, Pictures, Tab, chrome, header_cover, header_task_title, icon,
         input::{Copy, InputEvent, Paste, SelectAll, Submit, TextInput},
-        rows::{HandoffCards, RowContext, render_row},
+        rows::{DismissFailedHandler, HandoffCards, RowContext, render_row},
         select::SharedSelection,
         tab_bar, tab_header_with_task,
     },
@@ -52,6 +53,8 @@ pub enum ChatEvent {
         reply_to: Option<Arc<ReplyTo>>,
         files: Vec<AttachmentFile>,
     },
+    /// The user dismissed a failed outgoing message by its local ID.
+    DismissFailed(String),
     /// The user asked for the search screen.
     Search,
     /// The header's menu button was pressed.
@@ -1216,9 +1219,15 @@ impl Render for ChatView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.follow_drag(window);
         let owner = cx.entity().downgrade();
-        let on_link: super::select::LinkHandler = std::rc::Rc::new(move |target, _, cx| {
+        let on_link: super::select::LinkHandler = Rc::new(move |target, _, cx| {
             owner
                 .update(cx, |_, cx| cx.emit(ChatEvent::Link(target.to_owned())))
+                .ok();
+        });
+        let owner = cx.entity().downgrade();
+        let on_dismiss_failed: DismissFailedHandler = Rc::new(move |id, cx| {
+            owner
+                .update(cx, |_, cx| cx.emit(ChatEvent::DismissFailed(id.to_owned())))
                 .ok();
         });
         let (top_padding, bottom_padding) = list_padding(self.strips());
@@ -1244,6 +1253,7 @@ impl Render for ChatView {
                     .as_ref()
                     .is_some_and(|found| found.contains(&index));
                 row.handoff_cards = Some(&this.handoff_cards);
+                row.on_dismiss_failed = Some(on_dismiss_failed.clone());
                 row.avatar = this.avatar.clone();
                 render_row(&row)
             }),
@@ -1388,6 +1398,48 @@ mod tests {
 
     fn copied(cx: &VisualTestContext) -> Option<String> {
         cx.read_from_clipboard().and_then(|item| item.text())
+    }
+
+    #[gpui::test]
+    fn a_failure_cross_dismisses_only_the_clicked_message(cx: &mut TestAppContext) {
+        use std::cell::RefCell;
+
+        let (view, cx) = open(cx, &[]);
+        let dismissed = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|_, cx| {
+            let dismissed = dismissed.clone();
+            cx.subscribe(&view, move |_, event, _| {
+                if let ChatEvent::DismissFailed(id) = event {
+                    dismissed.borrow_mut().push(id.clone());
+                }
+            })
+            .detach();
+        });
+        view.update(cx, |view, cx| {
+            let rows = ["first", "second"]
+                .into_iter()
+                .map(|id| Row {
+                    kind: RowKind::Part(Part::SendFailure {
+                        message_id: id.into(),
+                        reason: "Not sent. Pickle answered with status 422".into(),
+                    }),
+                    side: Side::Mine,
+                    joined_above: false,
+                    joined_below: false,
+                    decorations: Default::default(),
+                })
+                .collect();
+            view.set_rows(rows, cx);
+            view.selection.borrow_mut().select_all(&view.rows);
+        });
+        cx.run_until_parked();
+
+        let cross = cx.debug_bounds("dismiss-failed-second").unwrap().center();
+        cx.simulate_mouse_down(cross, MouseButton::Left, Modifiers::none());
+        assert!(dismissed.borrow().is_empty());
+        assert!(view.read_with(cx, |view, _| !view.selection.borrow().is_empty()));
+        cx.simulate_mouse_up(cross, MouseButton::Left, Modifiers::none());
+        assert_eq!(*dismissed.borrow(), ["second"]);
     }
 
     #[gpui::test]
